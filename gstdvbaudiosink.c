@@ -76,7 +76,7 @@
 #include "common.h"
 #include "gstdvbaudiosink.h"
 #include "gstdvbsink-marshal.h"
-#ifdef DREAMBOX
+#if defined(DREAMBOX) || defined(VUPLUS)
 #include "dtsframe.h"
 #endif
 
@@ -1660,6 +1660,41 @@ static GstBuffer *gst_dvbaudiosink_dts_buffer(GstBuffer *buffer)
 }
 #endif
 
+#ifdef VUPLUS
+/* Returns a padded copy of a lone DTS core frame the driver would otherwise
+ * not lock onto (see dvb_dts_aligned_size), or NULL to use the buffer as is. */
+static GstBuffer *gst_dvbaudiosink_dts_align_buffer(GstBuffer *buffer)
+{
+	GstMapInfo input, output;
+	GstBuffer *aligned;
+	gsize padded;
+	if (!gst_buffer_map(buffer, &input, GST_MAP_READ))
+		return NULL;
+	padded = dvb_dts_aligned_size(input.data, input.size);
+	if (!padded)
+	{
+		gst_buffer_unmap(buffer, &input);
+		return NULL;
+	}
+	aligned = gst_buffer_new_allocate(NULL, padded, NULL);
+	if (!aligned || !gst_buffer_map(aligned, &output, GST_MAP_WRITE))
+	{
+		if (aligned) gst_buffer_unref(aligned);
+		gst_buffer_unmap(buffer, &input);
+		return NULL;
+	}
+	dvb_dts_align(output.data, padded, input.data, input.size);
+	gst_buffer_unmap(aligned, &output);
+	gst_buffer_unmap(buffer, &input);
+	if (!gst_buffer_copy_into(aligned, buffer, GST_BUFFER_COPY_METADATA, 0, -1))
+	{
+		gst_buffer_unref(aligned);
+		return NULL;
+	}
+	return aligned;
+}
+#endif
+
 static GstFlowReturn gst_dvbaudiosink_render(GstBaseSink *sink, GstBuffer *buffer)
 {
 	GstDVBAudioSink *self = GST_DVBAUDIOSINK(sink);
@@ -1741,6 +1776,19 @@ static GstFlowReturn gst_dvbaudiosink_render(GstBaseSink *sink, GstBuffer *buffe
 		gst_buffer_unref(disposebuffer);
 		buffer = disposebuffer = converted;
 		buffersize = gst_buffer_get_size(buffer);
+	}
+#endif
+
+#ifdef VUPLUS
+	if (self->bypass == AUDIOTYPE_DTS && !self->skip && !self->dts_cd)
+	{
+		GstBuffer *aligned = gst_dvbaudiosink_dts_align_buffer(buffer);
+		if (aligned)
+		{
+			gst_buffer_unref(disposebuffer);
+			buffer = disposebuffer = aligned;
+			buffersize = gst_buffer_get_size(buffer);
+		}
 	}
 #endif
 
