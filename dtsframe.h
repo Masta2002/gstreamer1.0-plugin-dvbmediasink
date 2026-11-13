@@ -50,10 +50,11 @@ static inline size_t dvb_dts_normalize(uint8_t *output, size_t capacity,
 }
 
 /*
- * Broadcom's DTS frame sync (found on the Vu+ Ultimo 4K) only locks onto core
- * frames whose size is a multiple of four bytes.  DVD style full rate DTS
- * uses 2013 byte frames, so the box opens the bitstream output and then sends
- * nothing a receiver can decode.  Blu-ray cores (2012 bytes) are unaffected.
+ * The drivers of several chipsets (Broadcom: Vu+ and GigaBlue 4K; HiSilicon:
+ * SF8008) only handle DTS core frames whose size is a multiple of four bytes.
+ * DVD style full rate DTS uses 2013 byte frames, and the box then sends
+ * nothing a receiver can decode, or noise.  Blu-ray cores (2012 bytes) are
+ * unaffected.
  *
  * A core frame may carry padding after its audio data: the decoder finds the
  * next frame through the FSIZE header field and ignores what is left over.
@@ -137,6 +138,24 @@ static inline void dvb_dts_align(uint8_t *output, size_t padded,
 			}
 		}
 	}
+}
+
+/* Whether a framed DTS buffer carries a DTS-HD extension substream (DTS-HD
+ * HRA, DTS-HD MA, DTS:X, DTS Express): it starts with one, or one follows a
+ * 16 bit big endian core frame. */
+static inline int dvb_dts_has_hd_extension(const uint8_t *input, size_t size)
+{
+	static const uint8_t exss[4] = { 0x64, 0x58, 0x20, 0x25 };
+	size_t frame_size;
+
+	if (!input || size < 8)
+		return 0;
+	if (!memcmp(input, exss, 4))
+		return 1;
+	if (input[0] != 0x7f || input[1] != 0xfe || input[2] != 0x80 || input[3] != 0x01)
+		return 0;
+	frame_size = (((size_t)input[5] & 0x03) << 12 | (size_t)input[6] << 4 | input[7] >> 4) + 1;
+	return size >= frame_size + 4 && !memcmp(input + frame_size, exss, 4);
 }
 
 #endif
