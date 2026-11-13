@@ -76,9 +76,7 @@
 #include "common.h"
 #include "gstdvbaudiosink.h"
 #include "gstdvbsink-marshal.h"
-#if defined(DREAMBOX) || defined(VUPLUS)
 #include "dtsframe.h"
-#endif
 
 GST_DEBUG_CATEGORY_STATIC(dvbaudiosink_debug);
 #define GST_CAT_DEFAULT dvbaudiosink_debug
@@ -682,6 +680,77 @@ static GstCaps *gst_dvbaudiosink_get_caps(GstBaseSink *basesink, GstCaps *filter
 	return caps;
 }
 
+/*
+ * Some drivers pass DTS-HD MA and DTS:X through in full only in their
+ * DTS-HD mode (bypass mode 0x10); in plain DTS mode (2) they send the core
+ * alone.  The caps do not say whether a stream carries the HD extension, so
+ * for DTS the decoder is not started from set_caps but on the first frame,
+ * in the mode that frame calls for.
+ *
+ * Only where the driver's DTS-HD mode is known to cope with a receiver that
+ * has no DTS-HD: the drivers with /proc/stb/audio/dtshd (e.g. the Vu+ Duo 4K
+ * Lite's dvb.ko / nexus.ko, GigaBlue), and the dvb-bcm7444.ko of the Vu+
+ * Ultimo 4K and Duo 4K SE, which oe-alliance-core patches for this
+ * (vendor-driver-fixes, patch_dvb_bcm7444_audio.py).  An unpatched
+ * dvb-bcm7444.ko would give such a receiver no sound at all, so everything
+ * else stays on plain DTS.
+ *
+ * The box is read at run time: the shared machines of oe-alliance-core
+ * 6.0-next build the Ultimo 4K together with the Solo 4K (vu7376) and the
+ * Duo 4K SE together with the Duo 4K (vu7376duo), whose drivers are not
+ * patched, so the machine name of the build cannot tell them apart.
+ */
+static gboolean gst_dvbaudiosink_dts_hd_mode_usable(void)
+{
+#if defined(DREAMBOX)
+	/* Dreambox: DTS is handled by gst_dvbaudiosink_dts_buffer() */
+	return FALSE;
+#else
+	char model[32] = "";
+	FILE *f;
+
+	if (access("/proc/stb/audio/dtshd", F_OK) == 0)
+		return TRUE;
+	f = fopen("/proc/stb/info/vumodel", "r");
+	if (f)
+	{
+		if (fgets(model, sizeof(model), f))
+			model[strcspn(model, "\r\n")] = '\0';
+		fclose(f);
+	}
+	return !strcmp(model, "ultimo4k") || !strcmp(model, "duo4kse");
+#endif
+}
+
+static gboolean gst_dvbaudiosink_dts_start(GstDVBAudioSink *self, GstBuffer *buffer)
+{
+	GstMapInfo map;
+	gboolean hd = FALSE;
+	self->dts_start_pending = FALSE;
+	if (gst_buffer_map(buffer, &map, GST_MAP_READ))
+	{
+		hd = dvb_dts_has_hd_extension(map.data, map.size);
+		gst_buffer_unmap(buffer, &map);
+	}
+	self->bypass = hd ? AUDIOTYPE_DTS_HD : AUDIOTYPE_DTS;
+	GST_INFO_OBJECT(self, "DTS %s, set bypass 0x%02x", hd ? "with HD extension" : "core only", self->bypass);
+	if (self->fd < 0 || ioctl(self->fd, AUDIO_SET_BYPASS_MODE, self->bypass) < 0)
+	{
+		GST_ELEMENT_ERROR(self, STREAM, TYPE_NOT_FOUND,(NULL),("hardware decoder can't be set to bypass mode 0x%02x", self->bypass));
+		return FALSE;
+	}
+	ioctl(self->fd, AUDIO_PLAY);
+	/* the state change to PLAYING may have gone by with nothing to continue */
+	if (!self->paused)
+		ioctl(self->fd, AUDIO_CONTINUE);
+	self->playing = TRUE;
+
+	GST_OBJECT_LOCK(self);
+	gst_dvbaudiosink_apply_audio_channel(self, self->audio_channel);
+	GST_OBJECT_UNLOCK(self);
+	return TRUE;
+}
+
 static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 {
 	GstDVBAudioSink *self = GST_DVBAUDIOSINK(basesink);
@@ -692,6 +761,7 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 	self->ac4_raw = FALSE;
 #endif
 	self->bypass = AUDIOTYPE_UNKNOWN;
+	self->dts_start_pending = FALSE;
 
 	self->skip = 0;
 	self->aac_adts_header_valid = FALSE;
@@ -886,6 +956,9 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 		else
 			self->bypass = AUDIOTYPE_DTS;
 
+		/* plain DTS or the driver's DTS-HD mode: decided on the first frame */
+		self->dts_start_pending = !self->dts_cd && gst_dvbaudiosink_dts_hd_mode_usable();
+
 		GST_INFO_OBJECT(self, "MIMETYPE %s",type);
 	}
 #ifdef HAVE_TRUEHD
@@ -1035,6 +1108,19 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 	}
 	if (!self->playing)
 		GST_INFO_OBJECT(self, "set bypass 0x%02x", self->bypass);
+
+	if (self->dts_start_pending)
+	{
+		/* gst_dvbaudiosink_dts_start() sets the bypass mode and starts the
+		 * decoder once the first frame shows which mode it has to be */
+		if (self->playing && self->fd >= 0)
+		{
+			ioctl(self->fd, AUDIO_STOP, 0);
+			ioctl(self->fd, AUDIO_CLEAR_BUFFER);
+		}
+		self->playing = FALSE;
+		return TRUE;
+	}
 
 	if (self->playing && self->bypass != previous_bypass)
 	{
@@ -1660,11 +1746,17 @@ static GstBuffer *gst_dvbaudiosink_dts_buffer(GstBuffer *buffer)
 }
 #endif
 
-#ifdef VUPLUS
-/* Returns a padded copy of a lone DTS core frame the driver would otherwise
- * not lock onto (see dvb_dts_aligned_size), or NULL to use the buffer as is. */
+/* Returns a padded copy of a lone DTS core frame whose size is not a multiple
+ * of 4 bytes (see dvb_dts_aligned_size), or NULL to use the buffer as is.
+ * Done on every box: drivers of several chipsets cannot handle such frames
+ * (silence on Vu+ and GigaBlue 4K, noise on the SF8008), and a padded frame
+ * is valid DTS that decodes to the same audio. */
 static GstBuffer *gst_dvbaudiosink_dts_align_buffer(GstBuffer *buffer)
 {
+#ifdef DREAMBOX
+	/* Dreambox: DTS is handled by gst_dvbaudiosink_dts_buffer() */
+	return NULL;
+#else
 	GstMapInfo input, output;
 	GstBuffer *aligned;
 	gsize padded;
@@ -1692,8 +1784,8 @@ static GstBuffer *gst_dvbaudiosink_dts_align_buffer(GstBuffer *buffer)
 		return NULL;
 	}
 	return aligned;
-}
 #endif
+}
 
 static GstFlowReturn gst_dvbaudiosink_render(GstBaseSink *sink, GstBuffer *buffer)
 {
@@ -1779,8 +1871,12 @@ static GstFlowReturn gst_dvbaudiosink_render(GstBaseSink *sink, GstBuffer *buffe
 	}
 #endif
 
-#ifdef VUPLUS
-	if (self->bypass == AUDIOTYPE_DTS && !self->skip && !self->dts_cd)
+	if (self->dts_start_pending && !gst_dvbaudiosink_dts_start(self, buffer))
+	{
+		gst_buffer_unref(disposebuffer);
+		return GST_FLOW_ERROR;
+	}
+	if ((self->bypass == AUDIOTYPE_DTS || self->bypass == AUDIOTYPE_DTS_HD) && !self->skip && !self->dts_cd)
 	{
 		GstBuffer *aligned = gst_dvbaudiosink_dts_align_buffer(buffer);
 		if (aligned)
@@ -1790,7 +1886,6 @@ static GstFlowReturn gst_dvbaudiosink_render(GstBaseSink *sink, GstBuffer *buffe
 			buffersize = gst_buffer_get_size(buffer);
 		}
 	}
-#endif
 
 	if (buffer)
 	{

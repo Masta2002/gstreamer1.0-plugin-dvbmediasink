@@ -140,6 +140,8 @@ struct _GstDVBAudioSink
 	gdouble rate;
 	gboolean playing, paused, flushing, unlocking;
 	gboolean pts_written, synchronized, pass_eos, dts_cd;
+	/* DTS: the decoder is started on the first frame, see gst_dvbaudiosink_dts_start() */
+	gboolean dts_start_pending;
 	gboolean flushed, using_dts_downmix, first_paused;
 	gint64 lastpts;
 	gint64 timestamp_offset;
