@@ -189,6 +189,15 @@ static guint gst_dvbaudiosink_signals[LAST_SIGNAL] = { 0 };
 		"framed =(boolean) true; "
 #endif
 
+/*
+ * TrueHD as the demuxer frames it, for decoders that take the access
+ * units as they are in a PES (the WeTek Play2 decodes them in software).
+ */
+#define TRUEHDCAPS \
+		"audio/x-true-hd; "
+/* no bypass value of its own in the driver API; the decoder probes it */
+#define AUDIOTYPE_TRUEHD ((t_audio_type)0x12)
+
 #define WMACAPS \
 		"audio/x-wma; " \
 
@@ -209,6 +218,14 @@ static guint gst_dvbaudiosink_signals[LAST_SIGNAL] = { 0 };
 		"format = (string) { "GST_AUDIO_NE(S32)", "GST_AUDIO_NE(S24)", "GST_AUDIO_NE(S16)", S8, "GST_AUDIO_NE(U32)", "GST_AUDIO_NE(U24)", "GST_AUDIO_NE(U16)", U8 }, " \
 		"layout = (string) { interleaved, non-interleaved }, " \
 		"rate = (int) [ 1, 48000 ], " "channels = (int) [ 1, 2 ]; "
+#elif defined(HAVE_MULTICHANNEL_PCM)
+/* the decoder keeps up to eight channels (multi-channel PCM over HDMI) or
+ * downmixes them itself; interleaved only, it takes no planar PCM */
+#define PCMCAPS \
+		"audio/x-raw, " \
+		"format = (string) { "GST_AUDIO_NE(S32)", "GST_AUDIO_NE(S24)", "GST_AUDIO_NE(S16)", S8, "GST_AUDIO_NE(U32)", "GST_AUDIO_NE(U24)", "GST_AUDIO_NE(U16)", U8 }, " \
+		"layout = (string) interleaved, " \
+		"rate = (int) [ 1, MAX ], " "channels = (int) [ 1, 8 ]; "
 #else
 #define PCMCAPS \
 		"audio/x-raw, " \
@@ -233,6 +250,9 @@ GST_STATIC_PAD_TEMPLATE(
 #endif
 #ifdef HAVE_DTS
 		DTSCAPS
+#endif
+#ifdef HAVE_TRUEHD
+		TRUEHDCAPS
 #endif
 #ifdef HAVE_LPCM
 		LPCMCAPS
@@ -632,6 +652,9 @@ static GstCaps *gst_dvbaudiosink_get_caps(GstBaseSink *basesink, GstCaps *filter
 #ifdef HAVE_PCM
 		PCMCAPS
 #endif
+#ifdef HAVE_TRUEHD
+		TRUEHDCAPS
+#endif
 	);
 
 #if defined(HAVE_DTS) && ((!defined(DREAMBOX) && !defined(VUPLUS) && !defined(OSMIO4K)) || ((defined(DREAMBOX) || defined(VUPLUS)) && !defined(HAVE_DTSDOWNMIX)))
@@ -860,6 +883,13 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 
 		GST_INFO_OBJECT(self, "MIMETYPE %s",type);
 	}
+#ifdef HAVE_TRUEHD
+	else if (!strcmp(type, "audio/x-true-hd"))
+	{
+		self->bypass = AUDIOTYPE_TRUEHD;
+		GST_INFO_OBJECT(self, "MIMETYPE %s", type);
+	}
+#endif
 	else if (!strcmp(type, "audio/x-wma"))
 	{
 		const GValue *codec_data = gst_structure_get_value(structure, "codec_data");

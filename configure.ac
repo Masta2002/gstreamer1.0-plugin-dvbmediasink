@@ -194,6 +194,13 @@ if test "$have_dts" = "yes"; then
 	AC_DEFINE([HAVE_DTS],[1],[Define to 1 for dts support])
 fi
 
+AC_ARG_WITH(truehd,
+	AS_HELP_STRING([--with-truehd],[support TrueHD access units, yes or no]),
+	[have_truehd=$withval],[have_truehd=no])
+if test "$have_truehd" = "yes"; then
+	AC_DEFINE([HAVE_TRUEHD],[1],[Define to 1 for TrueHD support])
+fi
+
 AC_ARG_WITH(lpcm,
 	AS_HELP_STRING([--with-lpcm],[support LPCM, yes or no]),
 	[have_lpcm=$withval],[have_lpcm=yes])
@@ -220,6 +227,13 @@ AC_ARG_WITH(pcm,
 	[have_pcm=$withval],[have_pcm=no])
 if test "$have_pcm" = "yes"; then
 	AC_DEFINE([HAVE_PCM],[1],[Define to 1 for PCM support])
+fi
+
+AC_ARG_WITH(multichannel-pcm,
+	AS_HELP_STRING([--with-multichannel-pcm],[support up to eight interleaved PCM channels, yes or no]),
+	[have_multichannel_pcm=$withval],[have_multichannel_pcm=no])
+if test "$have_multichannel_pcm" = "yes"; then
+	AC_DEFINE([HAVE_MULTICHANNEL_PCM],[1],[Define to 1 for multichannel PCM support])
 fi
 
 AC_ARG_WITH(eac3,
