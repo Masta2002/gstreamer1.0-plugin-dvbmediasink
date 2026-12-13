@@ -506,7 +506,7 @@ static int __inline encode_vol_header(BW* p, M4V_VOL* vol)
 	return 0;
 }
 
-static int __inline encode_vop_header(BW* p, M4V_VOP* vop, int time_bits, int vop_not_coded)
+static int __inline encode_vop_header(BW* p, const M4V_VOP* vop, int time_bits, int vop_not_coded)
 {
 //	static int time_old = 0;
 
@@ -624,7 +624,7 @@ void m4v_encode_m4v_header(BW* bw, M4V_VOL* vol, uint32 time)
 	encode_user_header(bw);
 }
 
-void m4v_encode_vop_header(BW* bw, M4V_VOP* vop, int time_bits, int vop_not_coded)
+void m4v_encode_vop_header(BW* bw, const M4V_VOP* vop, int time_bits, int vop_not_coded)
 {
 	encode_vop_header(bw, vop, time_bits, vop_not_coded);
 }

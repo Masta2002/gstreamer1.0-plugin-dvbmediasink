@@ -16,10 +16,7 @@ static gboolean get_downmix_setting();
 GST_DEBUG_CATEGORY_STATIC(dtsdownmix_debug);
 #define GST_CAT_DEFAULT (dtsdownmix_debug)
 
-static GstStaticPadTemplate sink_factory = GST_STATIC_PAD_TEMPLATE ("sink",
-	GST_PAD_SINK,
-	GST_PAD_ALWAYS,
-	GST_STATIC_CAPS(
+static const char sink_caps_str[] =
 #ifdef DREAMBOX
 			"audio/x-dts, "
 			"framed =(boolean) true; "
@@ -30,7 +27,12 @@ static GstStaticPadTemplate sink_factory = GST_STATIC_PAD_TEMPLATE ("sink",
 			"frame-size = (int) [ 1, 2012 ]; "
 #endif
 			"audio/x-private1-dts, "
-			"framed =(boolean) true; ")
+			"framed =(boolean) true; ";
+
+static GstStaticPadTemplate sink_factory = GST_STATIC_PAD_TEMPLATE ("sink",
+	GST_PAD_SINK,
+	GST_PAD_ALWAYS,
+	GST_STATIC_CAPS(sink_caps_str)
 	);
 
 static GstStaticPadTemplate src_factory = GST_STATIC_PAD_TEMPLATE ("src",
@@ -75,10 +77,8 @@ static void gst_dtsdownmix_base_init(gpointer g_class)
 
 static void gst_dtsdownmix_class_init(GstDtsDownmixClass *klass)
 {
-	GObjectClass *gobject_class;
 	GstElementClass *gstelement_class;
 
-	gobject_class = (GObjectClass *) klass;
 	gstelement_class = (GstElementClass *) klass;
 	parent_class = g_type_class_ref(GST_TYPE_ELEMENT);
 	gstelement_class->change_state = gst_dtsdownmix_change_state;
@@ -419,7 +419,7 @@ static GstFlowReturn gst_dtsdownmix_chain(GstPad *pad, GstObject *parent, GstBuf
 	{
 		if (dts->dtsheader[0])
 		{
-			if (memcmp(dts->dtsheader, data, 4))
+			if (memcmp(dts->dtsheader, data, 4) != 0)
 			{
 				data++;
 				size--;
@@ -461,7 +461,7 @@ static GstFlowReturn gst_dtsdownmix_chain(GstPad *pad, GstObject *parent, GstBuf
 		}
 		else
 		{
-			GST_LOG("Not enough data available (needed %d had %d)", dts->framelength, size);
+			GST_LOG("Not enough data available (needed %d had %" G_GSIZE_FORMAT ")", dts->framelength, size);
 			break;
 		}
 	}
@@ -506,7 +506,7 @@ static void set_stcmode(GstDtsDownmix *dts)
 	}
 }
 
-static void restore_stcmode(GstDtsDownmix *dts)
+static void restore_stcmode(const GstDtsDownmix *dts)
 {
 	if (dts->stcmode[0])
 	{

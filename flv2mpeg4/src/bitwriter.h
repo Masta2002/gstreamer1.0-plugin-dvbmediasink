@@ -144,12 +144,12 @@ static void __inline flash_bw(BW* p)
 	p->bitoffset = 0;
 }
 
-static uint32 __inline get_bw_pos(BW* p)
+static uint32 __inline get_bw_pos(const BW* p)
 {
 	return p->pos* 8 + p->bitoffset;
 }
 
-static void __inline put_vlcdec(BW* bw, VLCDEC* vlcdec)
+static void __inline put_vlcdec(BW* bw, const VLCDEC* vlcdec)
 {
 	put_bits(bw, vlcdec->bits, vlcdec->value);
 }
