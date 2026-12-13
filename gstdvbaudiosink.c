@@ -2352,7 +2352,7 @@ GST_PLUGIN_DEFINE(
 	dvbaudiosink,
 	"DVB Audio Output",
 	plugin_init,
-	VERSION,
+	PLUGIN_VERSION,
 	"LGPL",
 	"GStreamer",
 	"http://gstreamer.net/"

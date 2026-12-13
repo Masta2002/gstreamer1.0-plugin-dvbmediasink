@@ -227,4 +227,4 @@ static gboolean plugin_init(GstPlugin *plugin)
 }
 
 GST_PLUGIN_DEFINE(GST_VERSION_MAJOR, GST_VERSION_MINOR, flv2mpeg4, "H.263 to MPEG-4 converter",
-	plugin_init, VERSION, "LGPL", "GStreamer", "http://gstreamer.net/")
+	plugin_init, PLUGIN_VERSION, "LGPL", "GStreamer", "http://gstreamer.net/")
