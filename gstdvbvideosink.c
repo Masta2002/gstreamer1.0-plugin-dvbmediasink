@@ -3125,6 +3125,7 @@ static GstStateChangeReturn gst_dvbvideosink_change_state(GstElement *element, G
 	But machine is also added as a defined var containing the stb box group for mediasink , this can then be used :
 	in a if (!strcmp(machine, "<stbgroup>")) where stbgroup comes from ${MACHINE} at compile time.
 	example for a dreambox 8000 it will be dm8000 for vuplus duo2 it will be vuduo2 for mutant51 it will be hd51. */
+		GST_INFO_OBJECT(self, "VERSION %s", PLUGIN_VERSION);
 #ifdef machine
 		GST_INFO_OBJECT(self,"BUILD FOR STB BOXTYPE %s", machine);
 #endif
@@ -3244,7 +3245,7 @@ GST_PLUGIN_DEFINE (
 	dvbvideosink,
 	"DVB Video Output",
 	plugin_init,
-	VERSION,
+	PLUGIN_VERSION,
 	"LGPL",
 	"GStreamer",
 	"http://gstreamer.net/"

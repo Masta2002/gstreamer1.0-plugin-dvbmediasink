@@ -556,4 +556,4 @@ GST_PLUGIN_DEFINE (GST_VERSION_MAJOR,
 		GST_VERSION_MINOR,
 		mpeg4p2unpack,
 		"MPEG4-Part2 video unpacker",
-		plugin_init, VERSION, "LGPL", "GStreamer", "http://gstreamer.net/");
+		plugin_init, PLUGIN_VERSION, "LGPL", "GStreamer", "http://gstreamer.net/");

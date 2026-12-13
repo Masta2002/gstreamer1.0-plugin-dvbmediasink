@@ -1,5 +1,11 @@
 #ifndef _common_h
 #define _common_h
+
+/* configure sets it from the git revision, see configure.ac */
+#ifndef PLUGIN_VERSION
+#define PLUGIN_VERSION VERSION
+#endif
+
 #include <unistd.h>
 #include <stdint.h>
 #include <string.h>
