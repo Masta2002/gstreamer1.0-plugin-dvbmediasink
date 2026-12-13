@@ -144,6 +144,9 @@ struct _GstDVBAudioSink
 	gboolean dts_start_pending;
 	gboolean flushed, using_dts_downmix, first_paused;
 	gint64 lastpts;
+	/* decoder time at the end of the latest written buffer with a PTS,
+	 * -1: none since start or flush */
+	gint64 written_end;
 	gint64 timestamp_offset;
 	gint8 ok_to_write;
 
