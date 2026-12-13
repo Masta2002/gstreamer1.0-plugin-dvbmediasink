@@ -3,7 +3,7 @@
  * included, so its static functions are reachable; nothing opens a device.
  * Build (after configure + make, from the build directory):
  *   cc -DHAVE_CONFIG_H -I. -I<srcdir> [-include dvb_compat.h] \
- *      <srcdir>/.github/ci/test_videosink.c <srcdir>/common.c gstdvbsink-marshal.c \
+ *      <srcdir>/.github/ci/test_videosink.c <srcdir>/common.c \
  *      $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-base-1.0) -o test_videosink
  * Exit code 0: all passed. */
 #include "../../gstdvbvideosink.c"
