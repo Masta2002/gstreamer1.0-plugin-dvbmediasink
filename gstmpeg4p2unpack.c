@@ -108,10 +108,8 @@ static void gst_mpeg4p2unpack_base_init(gpointer g_class)
 
 static void gst_mpeg4p2unpack_class_init(GstMpeg4P2UnpackClass *klass)
 {
-	GObjectClass *gobject_class;
 	GstElementClass *gstelement_class;
 
-	gobject_class = (GObjectClass *) klass;
 	gstelement_class = (GstElementClass *) klass;
 	parent_class = g_type_class_ref(GST_TYPE_ELEMENT);
 	gstelement_class->change_state = gst_mpeg4p2unpack_change_state;
@@ -349,7 +347,7 @@ static GstFlowReturn gst_mpeg4p2unpack_handle_frame(GstMpeg4P2Unpack *self, GstB
 	unsigned int pos = 0;
 	while (pos < data_len)
 	{
-		if (memcmp(&data[pos], "\x00\x00\x01\xb6", 4))
+		if (memcmp(&data[pos], "\x00\x00\x01\xb6", 4) != 0)
 		{
 			pos++;
 			continue;

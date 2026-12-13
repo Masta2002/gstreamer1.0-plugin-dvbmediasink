@@ -232,12 +232,7 @@ static guint gst_dvbaudiosink_signals[LAST_SIGNAL] = { 0 };
 		"rate = (int) [ 1, MAX ], " "channels = (int) [ 1, 2 ]; "
 #endif
 
-static GstStaticPadTemplate sink_factory =
-GST_STATIC_PAD_TEMPLATE(
-	"sink",
-	GST_PAD_SINK,
-	GST_PAD_ALWAYS,
-	GST_STATIC_CAPS(
+static const char sink_caps_str[] =
 		MPEGCAPS 
 		AC3CAPS
 #ifdef GTXCOMBO
@@ -264,7 +259,14 @@ GST_STATIC_PAD_TEMPLATE(
 #ifdef HAVE_PCM
 		PCMCAPS
 #endif
-	)
+		;
+
+static GstStaticPadTemplate sink_factory =
+GST_STATIC_PAD_TEMPLATE(
+	"sink",
+	GST_PAD_SINK,
+	GST_PAD_ALWAYS,
+	GST_STATIC_CAPS(sink_caps_str)
 );
 
 #define AUDIO_ENCODING_UNKNOWN  0xFF
@@ -946,7 +948,7 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 						GST_INFO_OBJECT(self, "no codec data");
 						if (gst_structure_get_int(structure, "rate", &caps_rate) && gst_structure_get_int(structure, "channels", &caps_channels))
 						{
-							guint samplingrates[] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 0 };
+							const guint samplingrates[] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 0 };
 							do
 							{
 								if (samplingrates[caps_rate_idx] == caps_rate) break;
@@ -1071,7 +1073,7 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 		if (codec_data)
 		{
 			guint8 *data;
-			guint8 *codec_data_pointer;
+			const guint8 *codec_data_pointer;
 			gint codec_data_size;
 			gint codecid = 0x160 + wmaversion - 1;
 			GstMapInfo map, codecdatamap;
@@ -1474,12 +1476,11 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 		gst_event_parse_segment(event, &segment);
 		GstFormat format;
 		gdouble rate;
-		guint64 start, end, pos;
+		guint64 start, pos;
 		gint64 start_dvb;
 		format = segment->format;
 		rate = segment->rate;
 		start = segment->start;
-		end = segment->stop;
 		pos = segment->position;
 		start_dvb = start / 11111LL;
 		GST_INFO_OBJECT(self, "GST_EVENT_SEGMENT rate=%f format=%d start=%"G_GUINT64_FORMAT " position=%"G_GUINT64_FORMAT, rate, format, start, pos);
@@ -1552,7 +1553,7 @@ static int audio_write(GstDVBAudioSink *self, GstBuffer *buffer, size_t start, s
 	{
 		if (self->flushing)
 		{
-			GST_INFO_OBJECT(self, "flushing, skip %d bytes", len - written);
+			GST_INFO_OBJECT(self, "flushing, skip %" G_GSIZE_FORMAT " bytes", len - written);
 			break;
 		}
 		else if (self->paused || self->unlocking)
@@ -1560,12 +1561,12 @@ static int audio_write(GstDVBAudioSink *self, GstBuffer *buffer, size_t start, s
 			GST_OBJECT_LOCK(self);
 			queue_push(&self->queue, buffer, written, end);
 			GST_OBJECT_UNLOCK(self);
-			GST_INFO_OBJECT(self, "pushed %d bytes to queue", len - written);
+			GST_INFO_OBJECT(self, "pushed %" G_GSIZE_FORMAT " bytes to queue", len - written);
 			break;
 		}
 		else
 		{
-			GST_TRACE_OBJECT(self, "going into poll, have %d bytes to write", len - written);
+			GST_TRACE_OBJECT(self, "going into poll, have %" G_GSIZE_FORMAT " bytes to write", len - written);
 		}
 #if defined(__sh__) && !defined(CHECK_DRAIN)
 		pfd[1].revents = POLLOUT;
@@ -1950,7 +1951,6 @@ static GstFlowReturn gst_dvbaudiosink_render(GstBaseSink *sink, GstBuffer *buffe
 	gsize buffersize;
 	buffersize = gst_buffer_get_size(buffer);
 	GstClockTime timestamp = GST_BUFFER_PTS(buffer);
-	gint i = 0;
 	if (self->ok_to_write == 0)
 	{
 		// wait 1 seconds after flush and new segment 
