@@ -89,7 +89,7 @@ static int readMpegProc(const char *str, int decoder)
 {
 	int val = -1;
 	char tmp[64];
-	sprintf(tmp, "/proc/stb/vmpeg/%d/%s", decoder, str);
+	snprintf(tmp, sizeof(tmp), "/proc/stb/vmpeg/%d/%s", decoder, str);
 	FILE *f = fopen(tmp, "r");
 	if(f)
 	{
@@ -1079,16 +1079,18 @@ static gint64 gst_dvbvideosink_get_decoder_time (GstDVBVideoSink *self);
 static gint64 gst_dvbvideosink_get_video_codec (GstDVBVideoSink *self);
 
 /* The hardware decoder index is selectable (property "decoder") so a second
- * instance can drive the PiP decoder (video1, /proc/stb/vmpeg/1). */
+ * instance can drive the PiP decoder (video1, /proc/stb/vmpeg/1).
+ * buf: DEV_PATH_SIZE bytes. */
+#define DEV_PATH_SIZE 64
 static const char *video_device_path(GstDVBVideoSink *self, char *buf)
 {
-	sprintf(buf, "/dev/dvb/adapter0/video%u", self->decoder);
+	snprintf(buf, DEV_PATH_SIZE, "/dev/dvb/adapter0/video%u", self->decoder);
 	return buf;
 }
 
 static const char *fallback_framerate_path(GstDVBVideoSink *self, char *buf)
 {
-	sprintf(buf, "/proc/stb/vmpeg/%u/fallback_framerate", self->decoder);
+	snprintf(buf, DEV_PATH_SIZE, "/proc/stb/vmpeg/%u/fallback_framerate", self->decoder);
 	return buf;
 }
 
@@ -2104,25 +2106,26 @@ static GstFlowReturn gst_dvbvideosink_render(GstBaseSink *sink, GstBuffer *buffe
 	if (self->codec_type == CT_H264 && !self->h264_initial_audelim_written)
 	{
 		int i = 0;
-		while( data[i] == 0 && i != data_len)
+		/* the leading zeros of the start code, within the buffer */
+		while (i < data_len && data[i] == 0)
 		{
-			GST_TRACE_OBJECT(self, "data[%d] = %d", i , data[i]); 
+			GST_TRACE_OBJECT(self, "data[%d] = %d", i , data[i]);
 			i++;
 		}
-		if (i > 1 && data[i] == 1)
+		if (i > 1 && i + 1 < data_len && data[i] == 1)
 		{
 			int au_type = data[i+1] & 0x1f;
-			char au_str[64];
+			const char *au_str;
 			switch(au_type)
 			{
-				case 1: strcpy(au_str, "SLICE"); break;
-				case 5: strcpy(au_str, "IDR"); break;
-				case 6: strcpy(au_str, "SEI"); break;
-				case 7: strcpy(au_str, "SPS"); break;
-				case 8: strcpy(au_str, "PPS"); break;
-				case 9: strcpy(au_str, "AU_DELIM"); break;
+				case 1: au_str = "SLICE"; break;
+				case 5: au_str = "IDR"; break;
+				case 6: au_str = "SEI"; break;
+				case 7: au_str = "SPS"; break;
+				case 8: au_str = "PPS"; break;
+				case 9: au_str = "AU_DELIM"; break;
 				default:
-					strcpy(au_str, "UNK");
+					au_str = "UNK";
 					break;
 			}
 			GST_DEBUG_OBJECT(self, "AU_TYPE = %s [%d]", au_str, au_type);
@@ -2263,7 +2266,6 @@ static GstFlowReturn gst_dvbvideosink_render(GstBaseSink *sink, GstBuffer *buffe
 			unsigned int sheader_data_len = 0;
 			while (pos < data_len && ok)
 			{
-				if (pos >= data_len) break;
 				pos += 7;
 				if (pos >=data_len) break;
 				sheader_data_len = 12;
@@ -2290,7 +2292,7 @@ static GstFlowReturn gst_dvbvideosink_render(GstBaseSink *sink, GstBuffer *buffe
 					{
 						pos += 1;
 						++sheader_data_len;
-						if (pos + 2 > data_len)
+						if (pos + 3 > data_len)
 						{
 							ok = FALSE;
 							break;
@@ -2308,7 +2310,7 @@ static GstFlowReturn gst_dvbvideosink_render(GstBaseSink *sink, GstBuffer *buffe
 					{
 						pos += 1;
 						++sheader_data_len;
-						if (pos + 2 > data_len)
+						if (pos + 3 > data_len)
 						{
 							ok = FALSE;
 							break;
@@ -2331,7 +2333,7 @@ static GstFlowReturn gst_dvbvideosink_render(GstBaseSink *sink, GstBuffer *buffe
 		else if (self->codec_data && self->must_send_header)
 		{
 			int pos = 0;
-			while (pos <= data_len - 4)
+			while (pos + 4 <= data_len)
 			{
 				if (memcmp(&data[pos], "\x00\x00\x01\xb8", 4)) /* find group start code */
 				{
@@ -2647,7 +2649,7 @@ static gboolean gst_dvbvideosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 					0x30, 0x7F, 0x00, 0x00, 0x01, 0xB2, 0x44, 0x69, /* 0 .. 7 */
 					0x76, 0x58, 0x33, 0x31, 0x31, 0x41, 0x4E, 0x44  /* 8 .. 15 */
 				};
-				self->codec_data = gst_buffer_new_and_alloc(63);
+				self->codec_data = gst_buffer_new_and_alloc(sizeof(brcm_divx311_sequence_header));
 				guint8 *data;
 				gint height, width;
 				GstMapInfo map;
@@ -2655,7 +2657,7 @@ static gboolean gst_dvbvideosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 				data = map.data;
 				gst_structure_get_int (structure, "height", &height);
 				gst_structure_get_int (structure, "width", &width);
-				memcpy(data, brcm_divx311_sequence_header, 63);
+				memcpy(data, brcm_divx311_sequence_header, sizeof(brcm_divx311_sequence_header));
 				data += 38;
 				data[0] = B_GET_BITS(width,11,4);
 				data[1] = B_SET_BITS("width [3..0]", B_GET_BITS(width,3,0), 7, 4) |
@@ -2776,7 +2778,7 @@ static gboolean gst_dvbvideosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 	if (self->stream_type != STREAMTYPE_UNKNOWN)
 	{
 		gint numerator, denominator;
-		char path_buf[64];
+		char path_buf[DEV_PATH_SIZE];
 		if (gst_structure_get_fraction (structure, "framerate", &numerator, &denominator))
 		{
 			FILE *f = fopen(fallback_framerate_path(self, path_buf), "w");
@@ -2955,7 +2957,7 @@ static gboolean gst_dvbvideosink_start(GstBaseSink *basesink)
 
 	GST_DEBUG_OBJECT(self, "start");
 	FILE *f;
-	char path_buf[64];
+	char path_buf[DEV_PATH_SIZE];
 
 	if (socketpair(PF_UNIX, SOCK_STREAM, 0, self->unlockfd) < 0)
 	{
@@ -3016,7 +3018,7 @@ static gboolean gst_dvbvideosink_stop(GstBaseSink *basesink)
 {
 	GstDVBVideoSink *self = GST_DVBVIDEOSINK(basesink);
 	FILE *f = NULL;
-	char path_buf[64];
+	char path_buf[DEV_PATH_SIZE];
 	GST_INFO_OBJECT(self, "stop");
 	if (self->fd >= 0)
 	{
