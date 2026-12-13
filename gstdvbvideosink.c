@@ -1346,6 +1346,55 @@ static gint64 gst_dvbvideosink_get_video_codec(GstDVBVideoSink *self)
 	return self->stream_type;
 }
 
+/* posts what a VIDEO_GET_EVENT reports (picture size, frame rate, ...) */
+static void video_post_event(GstDVBVideoSink *self)
+{
+	GstStructure *s;
+	GstMessage *msg;
+	struct video_event evt;
+	if (ioctl(self->fd, VIDEO_GET_EVENT, &evt) < 0)
+	{
+		g_warning("failed to ioctl VIDEO_GET_EVENT!");
+	}
+	else
+	{
+		GST_INFO_OBJECT (self, "VIDEO_EVENT %d", evt.type);
+		if (evt.type == VIDEO_EVENT_SIZE_CHANGED) {
+			s = gst_structure_new ("eventSizeChanged",
+				"aspect_ratio", G_TYPE_INT, evt.u.size.aspect_ratio == 0 ? 2 : 3,
+				"width", G_TYPE_INT, evt.u.size.w,
+				"height", G_TYPE_INT, evt.u.size.h, NULL);
+			msg = gst_message_new_element (GST_OBJECT(self), s);
+			gst_element_post_message (GST_ELEMENT(self), msg);
+		}
+		else if (evt.type == VIDEO_EVENT_FRAME_RATE_CHANGED)
+		{
+			s = gst_structure_new ("eventFrameRateChanged",
+				"frame_rate", G_TYPE_INT, evt.u.frame_rate, NULL);
+			msg = gst_message_new_element (GST_OBJECT(self), s);
+			gst_element_post_message (GST_ELEMENT(self), msg);
+		}
+		else if (evt.type == 16 /*VIDEO_EVENT_PROGRESSIVE_CHANGED*/)
+		{
+			s = gst_structure_new ("eventProgressiveChanged",
+				"progressive", G_TYPE_INT, evt.u.frame_rate, NULL);
+			msg = gst_message_new_element (GST_OBJECT(self), s);
+			gst_element_post_message (GST_ELEMENT(self), msg);
+		}
+		else if (evt.type == 17 /*VIDEO_EVENT_GAMMA_CHANGED*/)
+		{
+			s = gst_structure_new ("eventGammaChanged",
+				"gamma", G_TYPE_INT, evt.u.frame_rate, NULL);
+			msg = gst_message_new_element (GST_OBJECT(self), s);
+			gst_element_post_message (GST_ELEMENT(self), msg);
+		}
+		else
+		{
+			g_warning ("unhandled DVBAPI Video Event %d", evt.type);
+		}
+	}
+	}
+
 static gboolean gst_dvbvideosink_unlock(GstBaseSink *basesink)
 {
 	GstDVBVideoSink *self = GST_DVBVIDEOSINK (basesink);
@@ -1368,7 +1417,7 @@ static gboolean gst_dvbvideosink_event(GstBaseSink *sink, GstEvent *event)
 {
 	GstDVBVideoSink *self = GST_DVBVIDEOSINK (sink);
 	GST_DEBUG_OBJECT (self, "EVENT %s", gst_event_type_get_name(GST_EVENT_TYPE (event)));
-	int ret = TRUE, wait = FALSE;
+	int ret = TRUE;
 
 	switch (GST_EVENT_TYPE (event))
 	{
@@ -1397,6 +1446,9 @@ static gboolean gst_dvbvideosink_event(GstBaseSink *sink, GstEvent *event)
 		dream_flush(self);
 #endif
 		self->flushing = FALSE;
+		/* the decoder time of before the flush is gone */
+		self->pts_written = FALSE;
+		self->lastpts = 0;
 		GST_OBJECT_UNLOCK(self);
 		/* flush while media is playing requires a delay before rendering */
 		if (self->using_dts_downmix && !self->paused)
@@ -1421,6 +1473,10 @@ static gboolean gst_dvbvideosink_event(GstBaseSink *sink, GstEvent *event)
 		pfd[0].events = POLLIN;
 		pfd[1].fd = self->fd;
 		pfd[1].events = POLLIN;
+#ifndef DREAMNEXTGEN
+		/* a short media may end before the decoder reported its picture size */
+		pfd[1].events |= POLLPRI;
+#endif
 #ifdef DREAMNEXTGEN
 		/* readable means a pending event here, not an empty buffer: wait
 		 * for the PTS on screen to stand still */
@@ -1436,44 +1492,83 @@ static gboolean gst_dvbvideosink_event(GstBaseSink *sink, GstEvent *event)
 		gint64 previous_pts = 0;
 		gint64 current_pts = 0;
 		gboolean first_loop_done = FALSE;
+		gboolean in_pause = FALSE;
+		int events = 0;
 		GST_BASE_SINK_PREROLL_UNLOCK(sink);
  		while (1)
 		{
-				retval = poll(pfd, 2, 250);
+			retval = poll(pfd, 2, 250);
 
 			if (retval < 0)
 			{
+				if (errno == EINTR)
+					continue;
 				GST_INFO_OBJECT(self,"poll in EVENT_EOS");
 				ret = FALSE;
 				break;
 			}
 			else if (pfd[0].revents & POLLIN)
 			{
+				/* only a flush (seek, way to READY) ends the wait: it sets its
+				 * flag before it wakes the poll. The unlock of a pause (GstBaseSink
+				 * calls it on PLAYING to PAUSED, before this sink knows of the
+				 * pause) does not, the media has not ended then: wait on */
+				if (!sink->flushing && !self->flushing)
+				{
+					gchar command;
+					while (read(self->unlockfd[0], &command, 1) > 0)
+						;
+					GST_INFO_OBJECT(self, "woken while waiting for the end of the media, not flushing: waiting on");
+					continue;
+				}
 				GST_INFO_OBJECT(self, "wait EOS aborted!! media is not ended");
-				wait = TRUE;
 				ret = FALSE;
-				break;
-			}
-			/* video must first wait up on right playposition before sending eos by driver or position 
-			 * on fast boxes like the 4 K's the eos is send by short media (below buffer video-mem buffer lenght) to early
-			 * The video did not had the time to start playing.
-			 * If the media is long enough which means media lenght bigger then drivers video-mem this issue does not occur
-			*/
-			else if (pfd[1].revents & POLLIN && first_loop_done)
-			{
-				GST_INFO_OBJECT(self, "got buffer empty from driver!");
 				break;
 			}
 			else if (sink->flushing)
 			{
 				GST_INFO_OBJECT(self, "wait EOS flushing!!");
-				wait = TRUE;
 				ret = FALSE;
 				break;
 			}
-			else
+			if (pfd[1].revents & POLLPRI)
 			{
-				
+				video_post_event(self);
+				/* a driver which keeps signalling must not spin the loop */
+				if (++events >= 32)
+					pfd[1].events &= ~POLLPRI;
+				/* woken early: no decoder time comparison on this round */
+				if (!(pfd[1].revents & POLLIN))
+					continue;
+			}
+			if (self->paused)
+			{
+				/* the decoder time stands still while paused: not the end. An
+				 * empty driver buffer would keep the poll readable, so it is
+				 * not watched until the play goes on */
+				previous_pts = 0;
+				pfd[1].events &= ~POLLIN;
+				in_pause = TRUE;
+				continue;
+			}
+			if (in_pause)
+			{
+				in_pause = FALSE;
+				pfd[1].events |= POLLIN;
+				continue;
+			}
+			/* video must first wait up on right playposition before sending eos by driver or position
+			 * on fast boxes like the 4 K's the eos is send by short media (below buffer video-mem buffer lenght) to early
+			 * The video did not had the time to start playing.
+			 * If the media is long enough which means media lenght bigger then drivers video-mem this issue does not occur
+			*/
+			if (pfd[1].revents & POLLIN && first_loop_done)
+			{
+				GST_INFO_OBJECT(self, "got buffer empty from driver!");
+				break;
+			}
+			{
+
 				/* max 500 ms needed for 4K stb's for the first loop detection.
 				 * note streamed live media may have an eternal position of 0
 				 * We only will react on empty buffer event for streamed media which remains at zero
@@ -1493,7 +1588,7 @@ static gboolean gst_dvbvideosink_event(GstBaseSink *sink, GstEvent *event)
 						if(previous_pts == 0 && x < 1)
 						{
 							gst_sleepms(500);
-						}						
+						}
 						else
 							first_loop_done = TRUE;
 						GST_DEBUG_OBJECT(self,"poll out current_pts %" G_GINT64_FORMAT " previous_pts %" G_GINT64_FORMAT,
@@ -1501,6 +1596,13 @@ static gboolean gst_dvbvideosink_event(GstBaseSink *sink, GstEvent *event)
 						previous_pts = current_pts;
 						if(x < 1)
 							x++;
+						else if (previous_pts == -1)
+						{
+							/* no PTS was ever written (or the sink is not playing):
+							 * there is no decoder time to wait for */
+							GST_INFO_OBJECT(self, "no decoder time, end");
+							break;
+						}
 					}
 				}
 				else if (x < 1)
@@ -1614,7 +1716,7 @@ static gboolean gst_dvbvideosink_event(GstBaseSink *sink, GstEvent *event)
 	}
 	if (ret)
 		ret = GST_BASE_SINK_CLASS(parent_class)->event(sink, event);
-	else if (!wait)
+	else
 		gst_event_unref(event);
 
 	return ret;
@@ -1682,52 +1784,7 @@ static int video_write(GstBaseSink *sink, GstDVBVideoSink *self, GstBuffer *buff
 			}
 		}
 		if (pfd[1].revents & POLLPRI)
-		{
-			GstStructure *s;
-			GstMessage *msg;
-			struct video_event evt;
-			if (ioctl(self->fd, VIDEO_GET_EVENT, &evt) < 0)
-			{
-				g_warning("failed to ioctl VIDEO_GET_EVENT!");
-			}
-			else
-			{
-				GST_INFO_OBJECT (self, "VIDEO_EVENT %d", evt.type);
-				if (evt.type == VIDEO_EVENT_SIZE_CHANGED) {
-					s = gst_structure_new ("eventSizeChanged",
-						"aspect_ratio", G_TYPE_INT, evt.u.size.aspect_ratio == 0 ? 2 : 3,
-						"width", G_TYPE_INT, evt.u.size.w,
-						"height", G_TYPE_INT, evt.u.size.h, NULL);
-					msg = gst_message_new_element (GST_OBJECT(sink), s);
-					gst_element_post_message (GST_ELEMENT(sink), msg);
-				}
-				else if (evt.type == VIDEO_EVENT_FRAME_RATE_CHANGED)
-				{
-					s = gst_structure_new ("eventFrameRateChanged",
-						"frame_rate", G_TYPE_INT, evt.u.frame_rate, NULL);
-					msg = gst_message_new_element (GST_OBJECT(sink), s);
-					gst_element_post_message (GST_ELEMENT(sink), msg);
-				}
-				else if (evt.type == 16 /*VIDEO_EVENT_PROGRESSIVE_CHANGED*/)
-				{
-					s = gst_structure_new ("eventProgressiveChanged",
-						"progressive", G_TYPE_INT, evt.u.frame_rate, NULL);
-					msg = gst_message_new_element (GST_OBJECT(sink), s);
-					gst_element_post_message (GST_ELEMENT(sink), msg);
-				}
-				else if (evt.type == 17 /*VIDEO_EVENT_GAMMA_CHANGED*/)
-				{
-					s = gst_structure_new ("eventGammaChanged",
-						"gamma", G_TYPE_INT, evt.u.frame_rate, NULL);
-					msg = gst_message_new_element (GST_OBJECT(sink), s);
-					gst_element_post_message (GST_ELEMENT(sink), msg);
-				}
-				else
-				{
-					g_warning ("unhandled DVBAPI Video Event %d", evt.type);
-				}
-			}
-		}
+			video_post_event(self);
 		if (pfd[1].revents & POLLOUT)
 		{
 			int wr = 0;

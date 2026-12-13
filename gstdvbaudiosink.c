@@ -414,6 +414,7 @@ static void gst_dvbaudiosink_init(GstDVBAudioSink *self)
 	self->playing = self->flushing = self->unlocking = self->paused = self->first_paused = FALSE;
 	self->pts_written = self->using_dts_downmix = self->synchronized = self->dts_cd = FALSE;
 	self->lastpts = 0;
+	self->written_end = -1;
 	self->timestamp_offset = 0;
 	self->queue = NULL;
 	self->fd = -1;
@@ -1185,7 +1186,7 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 {
 	GstDVBAudioSink *self = GST_DVBAUDIOSINK(sink);
 	GST_DEBUG_OBJECT(self, "EVENT %s", gst_event_type_get_name(GST_EVENT_TYPE(event)));
-	gboolean ret = TRUE, wait = FALSE;
+	gboolean ret = TRUE;
 
 	switch (GST_EVENT_TYPE(event))
 	{
@@ -1212,6 +1213,10 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 		self->flushing = FALSE;
 		self->timestamp = GST_CLOCK_TIME_NONE;
 		self->fixed_buffertimestamp = GST_CLOCK_TIME_NONE;
+		/* the decoder time of before the flush is gone */
+		self->pts_written = FALSE;
+		self->lastpts = 0;
+		self->written_end = -1;
 		if (self->cache)
 		{
 			gst_buffer_unref(self->cache);
@@ -1246,6 +1251,7 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 		gint64 previous_pts = 0;
 		gint64 current_pts = 0;
 		gboolean first_loop_done = FALSE;
+		gboolean in_pause = FALSE;
 #ifdef DREAMNEXTGEN
 		int idle_loops = 0;
 #endif
@@ -1255,30 +1261,57 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 			retval = poll(pfd, 2, 250);
 			if (retval < 0)
 			{
+				if (errno == EINTR)
+					continue;
 				GST_INFO_OBJECT(self,"poll in EVENT_EOS");
 				ret = FALSE;
 				break;
 			}
 			else if ((pfd[0].revents & POLLIN) == POLLIN)
 			{
+				/* only a flush (seek, way to READY) ends the wait: it sets its
+				 * flag before it wakes the poll. The unlock of a pause (GstBaseSink
+				 * calls it on PLAYING to PAUSED, before this sink knows of the
+				 * pause) does not, the media has not ended then: wait on */
+				if (!sink->flushing && !self->flushing)
+				{
+					gchar command;
+					while (read(self->unlockfd[0], &command, 1) > 0)
+						;
+					GST_INFO_OBJECT(self, "woken while waiting for the end of the media, not flushing: waiting on");
+					continue;
+				}
 				GST_INFO_OBJECT(self, "wait EOS aborted!! media is not ended");
-				wait = TRUE;
 				ret = FALSE;
 				break;
-			}
-			else if ((pfd[1].revents & POLLIN) == POLLIN && first_loop_done)
-			{
-					GST_INFO_OBJECT(self, "got buffer empty from driver!");
-					break;
 			}
 			else if (sink->flushing)
 			{
 				GST_INFO_OBJECT(self, "wait EOS flushing!!");
-				wait = TRUE;
 				ret = FALSE;
 				break;
 			}
-			else
+			if (self->paused)
+			{
+				/* the decoder time stands still while paused: not the end. An
+				 * empty driver buffer would keep the poll readable, so it is
+				 * not watched until the play goes on */
+				previous_pts = 0;
+				pfd[1].events &= ~POLLIN;
+				in_pause = TRUE;
+				continue;
+			}
+			if (in_pause)
+			{
+				in_pause = FALSE;
+				pfd[1].events |= POLLIN;
+				continue;
+			}
+			if ((pfd[1].revents & POLLIN) == POLLIN && first_loop_done)
+			{
+				GST_INFO_OBJECT(self, "got buffer empty from driver!");
+				break;
+			}
 			{
 				
 				/* max 500 ms needed for 4K stb's for the first loop detection.
@@ -1296,6 +1329,16 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 				}
 #endif
 
+				/* some decoders keep their time running after the last frame
+				 * (E-AC3 on the Vu+ 4K boxes): it never stands still and the
+				 * driver reports no empty buffer. A decoder time a second past
+				 * the end of the latest written buffer is the end as well */
+				if (self->written_end >= 0 && current_pts > self->written_end + (gint64)GST_SECOND)
+				{
+					GST_INFO_OBJECT(self, "decoder time %" G_GINT64_FORMAT " past the written end %" G_GINT64_FORMAT ", push eos to basesink",
+						current_pts, self->written_end);
+					break;
+				}
 				if(current_pts > 0 || x >= 1)
 				{
 					if(previous_pts == current_pts && current_pts > 0)
@@ -1317,6 +1360,13 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 						previous_pts = current_pts;
 						if(x < 1)
 							x++;
+						else if (previous_pts == -1)
+						{
+							/* no PTS was ever written (or the sink is not playing):
+							 * there is no decoder time to wait for */
+							GST_INFO_OBJECT(self, "no decoder time, end");
+							break;
+						}
 					}
 				}
 				else if (x < 1)
@@ -1389,7 +1439,7 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 	}
 	if (ret)
 		ret = GST_BASE_SINK_CLASS(parent_class)->event(sink, event);
-	else if (!wait)
+	else
 		gst_event_unref(event);
 
 	return ret;
@@ -1705,6 +1755,11 @@ GstFlowReturn gst_dvbaudiosink_push_buffer(GstDVBAudioSink *self, GstBuffer *buf
 	if (audio_write(self, buffer, data - original_data, data - original_data + size) < 0) goto error;
 	if (timestamp != GST_CLOCK_TIME_NONE)
 	{
+		gint64 end = (gint64)timestamp - self->timestamp_offset;
+		if (duration != GST_CLOCK_TIME_NONE)
+			end += (gint64)duration;
+		if (end > self->written_end)
+			self->written_end = end;
 		self->pts_written = TRUE;
 	}
 	gst_buffer_unmap(self->pesheader_buffer, &pesheadermap);
@@ -1983,6 +2038,7 @@ static gboolean gst_dvbaudiosink_start(GstBaseSink * basesink)
 
 	self->pts_written = FALSE;
 	self->lastpts = 0;
+	self->written_end = -1;
 
 	return TRUE;
 error:
@@ -2051,6 +2107,7 @@ static gboolean gst_dvbaudiosink_stop(GstBaseSink * basesink)
 	self->playing = self->flushing = self->unlocking = self->paused = self->first_paused = FALSE;
 	self->pts_written = self->using_dts_downmix = self->synchronized = self->dts_cd = FALSE;
 	self->lastpts = 0;
+	self->written_end = -1;
 	self->timestamp_offset = 0;
 	self->queue = NULL;
 	self->unlockfd[0] = self->unlockfd[1] = -1;
