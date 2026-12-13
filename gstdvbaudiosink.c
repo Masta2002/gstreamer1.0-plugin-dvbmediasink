@@ -752,6 +752,79 @@ static gboolean gst_dvbaudiosink_dts_start(GstDVBAudioSink *self, GstBuffer *buf
 	return TRUE;
 }
 
+typedef struct
+{
+	const guint8 *data;
+	gsize size;
+	gsize bit;
+} asc_reader;
+
+static gboolean asc_bits(asc_reader *r, guint n, guint32 *value)
+{
+	guint32 v = 0;
+	if (r->bit + n > r->size * 8)
+		return FALSE;
+	while (n--)
+	{
+		v = (v << 1) | ((r->data[r->bit >> 3] >> (7 - (r->bit & 7))) & 1);
+		r->bit++;
+	}
+	*value = v;
+	return TRUE;
+}
+
+static gboolean asc_object_type(asc_reader *r, guint32 *aot)
+{
+	guint32 ext;
+	if (!asc_bits(r, 5, aot))
+		return FALSE;
+	if (*aot == 31)
+	{
+		if (!asc_bits(r, 6, &ext))
+			return FALSE;
+		*aot = 32 + ext;
+	}
+	return TRUE;
+}
+
+static gboolean asc_rate_index(asc_reader *r, guint32 *rate_idx)
+{
+	static const guint32 rates[] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
+	guint32 rate, i, best = 0;
+	if (!asc_bits(r, 4, rate_idx))
+		return FALSE;
+	if (*rate_idx != 15)
+		return *rate_idx < G_N_ELEMENTS(rates);
+	/* an explicit rate: ADTS only knows the table, take the nearest */
+	if (!asc_bits(r, 24, &rate))
+		return FALSE;
+	for (i = 1; i < G_N_ELEMENTS(rates); i++)
+	{
+		if (ABS((gint64)rates[i] - rate) < ABS((gint64)rates[best] - rate))
+			best = i;
+	}
+	*rate_idx = best;
+	return TRUE;
+}
+
+/* AudioSpecificConfig (ISO 14496-3 1.6.2.1) to the values of an ADTS header.
+ * HE-AAC (SBR, PS) gives the AAC core: the decoder finds SBR/PS implicitly. */
+static gboolean aac_parse_asc(const guint8 *data, gsize size, guint32 *profile, guint32 *rate_idx, guint32 *channels)
+{
+	asc_reader r = { data, size, 0 };
+	guint32 aot, ext_rate_idx;
+	if (!asc_object_type(&r, &aot) || !asc_rate_index(&r, rate_idx) || !asc_bits(&r, 4, channels))
+		return FALSE;
+	if (aot == 5 || aot == 29)
+	{
+		if (!asc_rate_index(&r, &ext_rate_idx) || !asc_object_type(&r, &aot))
+			return FALSE;
+	}
+	/* ADTS carries the profile in 2 bits: AAC Main, LC, SSR, LTP */
+	*profile = (aot >= 1 && aot <= 4) ? aot - 1 : 1;
+	return TRUE;
+}
+
 static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 {
 	GstDVBAudioSink *self = GST_DVBAUDIOSINK(basesink);
@@ -802,12 +875,14 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 			case 2:
 			case 4:
 			{
-				/* hack on sometimes wrong caps reparse by hls stream */
-				if(!self->audio_stream_type)
-					self->audio_stream_type = gst_structure_get_string(structure, "stream-type");
+				/* hack on sometimes wrong caps reparse by hls stream: the first
+				 * stream type stays (a copy, the caps it came from go away) */
 				if (!self->audio_stream_type)
 				{
-					self->audio_stream_type = gst_structure_get_string(structure, "stream-format");
+					const gchar *stream_type = gst_structure_get_string(structure, "stream-type");
+					if (!stream_type)
+						stream_type = gst_structure_get_string(structure, "stream-format");
+					self->audio_stream_type = g_strdup(stream_type);
 				}
 				if (self->audio_stream_type && !strcmp(self->audio_stream_type, "adts"))
 				{
@@ -827,15 +902,27 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 				{
 					const GValue *codec_data = gst_structure_get_value(structure, "codec_data");
 					GST_INFO_OBJECT(self, "MIMETYPE %s version %d(AAC-RAW)", type, mpegversion);
-					if (codec_data)
+					guint32 profile = 1, rate_idx = 0, channels = 0;
+					gboolean asc_ok = FALSE;
+					if (codec_data && G_VALUE_HOLDS(codec_data, GST_TYPE_BUFFER))
 					{
-						guint8 h[2];
-						gst_buffer_extract(gst_value_get_buffer(codec_data), 0, h, sizeof(h));
-						guint8 obj_type =h[0] >> 3;
-						guint8 rate_idx =((h[0] & 0x7) << 1) |((h[1] & 0x80) >> 7);
-						guint8 channels =(h[1] & 0x78) >> 3;
-						GST_INFO_OBJECT(self, "have codec data -> obj_type = %d, rate_idx = %d, channels = %d\n",
-							obj_type, rate_idx, channels);
+						GstMapInfo ascmap;
+						if (gst_buffer_map(gst_value_get_buffer(codec_data), &ascmap, GST_MAP_READ))
+						{
+							asc_ok = aac_parse_asc(ascmap.data, ascmap.size, &profile, &rate_idx, &channels);
+							gst_buffer_unmap(gst_value_get_buffer(codec_data), &ascmap);
+						}
+						if (!asc_ok)
+							GST_WARNING_OBJECT(self, "AAC codec data not understood, header from the caps");
+					}
+					if (asc_ok)
+					{
+						/* channel configuration 0 (a program config element): the caps know the count */
+						gint caps_channels;
+						if (!channels && gst_structure_get_int(structure, "channels", &caps_channels) && caps_channels > 0 && caps_channels <= 6)
+							channels = caps_channels;
+						GST_INFO_OBJECT(self, "have codec data -> profile = %u, rate_idx = %u, channels = %u",
+							profile, rate_idx, channels);
 						/* Sync point over a full byte */
 						self->aac_adts_header[0] = 0xFF;
 						/* Sync point continued over first 4 bits + static 4 bits
@@ -844,7 +931,7 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 						if (mpegversion == 2)
 							self->aac_adts_header[1] |= 8;
 						/* Object type over first 2 bits */
-						self->aac_adts_header[2] = (obj_type - 1) << 6;
+						self->aac_adts_header[2] = profile << 6;
 						/* rate index over next 4 bits */
 						self->aac_adts_header[2] |= rate_idx << 2;
 						/* channels over last 2 bits */
@@ -855,19 +942,19 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 					}
 					else
 					{
-						gint rate, channels, rate_idx = 0, obj_type = 1; // hardcoded yet.. hopefully this works every time ;)
+						gint caps_rate, caps_channels, caps_rate_idx = 0, obj_type = 1; // hardcoded yet.. hopefully this works every time ;)
 						GST_INFO_OBJECT(self, "no codec data");
-						if (gst_structure_get_int(structure, "rate", &rate) && gst_structure_get_int(structure, "channels", &channels))
+						if (gst_structure_get_int(structure, "rate", &caps_rate) && gst_structure_get_int(structure, "channels", &caps_channels))
 						{
 							guint samplingrates[] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 0 };
 							do
 							{
-								if (samplingrates[rate_idx] == rate) break;
-								++rate_idx;
-							} while (samplingrates[rate_idx]);
-							if (samplingrates[rate_idx])
+								if (samplingrates[caps_rate_idx] == caps_rate) break;
+								++caps_rate_idx;
+							} while (samplingrates[caps_rate_idx]);
+							if (samplingrates[caps_rate_idx])
 							{
-								GST_INFO_OBJECT(self, "mpegversion %d, channels %d, rate %d, rate_idx %d\n", mpegversion, channels, rate, rate_idx);
+								GST_INFO_OBJECT(self, "mpegversion %d, channels %d, rate %d, rate_idx %d\n", mpegversion, caps_channels, caps_rate, caps_rate_idx);
 								/* Sync point over a full byte */
 								self->aac_adts_header[0] = 0xFF;
 								/* Sync point continued over first 4 bits + static 4 bits
@@ -877,11 +964,11 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 								/* Object type over first 2 bits */
 								self->aac_adts_header[2] = obj_type << 6;
 								/* rate index over next 4 bits */
-								self->aac_adts_header[2] |= rate_idx << 2;
+								self->aac_adts_header[2] |= caps_rate_idx << 2;
 								/* channels over last 2 bits */
-								self->aac_adts_header[2] |=(channels & 0x4) >> 2;
+								self->aac_adts_header[2] |=(caps_channels & 0x4) >> 2;
 								/* channels continued over next 2 bits + 4 bits at zero */
-								self->aac_adts_header[3] =(channels & 0x3) << 6;
+								self->aac_adts_header[3] =(caps_channels & 0x3) << 6;
 								self->aac_adts_header_valid = TRUE;
 							}
 						}
@@ -2113,6 +2200,7 @@ static gboolean gst_dvbaudiosink_stop(GstBaseSink * basesink)
 	self->unlockfd[0] = self->unlockfd[1] = -1;
 	self->rate = 1.0;
 	self->timestamp = GST_CLOCK_TIME_NONE;
+	g_free(self->audio_stream_type);
 	self->audio_stream_type = NULL;
 #ifdef AUDIO_SET_ENCODING
 	self->use_set_encoding = TRUE;
