@@ -165,7 +165,7 @@ jobs:
           libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libdca-dev linux-libc-dev
         clang-tidy --version
 
-    # configure for config.h and the generated marshal header, then a
+    # configure for config.h, then a
     # compilation database with the flags of the build
     - name: Compilation database
       run: |
@@ -173,14 +173,13 @@ jobs:
         ./configure --with-machine=vuuno4kse --with-dtsdownmix --with-dts --with-pcm --with-eac3 \
           --with-amr --with-wmv --with-vb6 --with-vb8 --with-vb9 --with-spark --with-h265 \
           CPPFLAGS="-include $PWD/.github/ci/dvb_compat.h" > /dev/null
-        make gstdvbsink-marshal.h gstdvbsink-marshal.c
         FLAGS="-std=gnu11 -Wall -DHAVE_CONFIG_H -I. -include $PWD/.github/ci/dvb_compat.h"
         FLAGS="$FLAGS $(pkg-config --cflags gstreamer-1.0 gstreamer-base-1.0 gstreamer-plugins-base-1.0)"
         FLAGS="$FLAGS" python3 - <<'EOF'
         import glob, json, os, shlex
         flags = shlex.split(os.environ["FLAGS"])
         root = os.getcwd()
-        files = sorted(f for f in glob.glob("*.c") if not f.startswith("gstdvbsink-marshal"))
+        files = sorted(glob.glob("*.c"))
         db = [{"directory": root, "file": f, "arguments": ["clang", *flags, "-c", f]} for f in files]
         json.dump(db, open("compile_commands.json", "w"), indent=1)
         print(len(db), "files")

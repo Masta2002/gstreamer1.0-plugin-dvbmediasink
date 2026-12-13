@@ -35,7 +35,7 @@ done
 cc_test() {
 	gcc -O1 -g -Wall -Wno-unused-parameter -Wno-pointer-sign -Wno-unused-function -DHAVE_CONFIG_H \
 		-include "$src/.github/ci/dvb_compat.h" -I. -I"$src" \
-		"$src/.github/ci/$1.c" "$src/common.c" gstdvbsink-marshal.c \
+		"$src/.github/ci/$1.c" "$src/common.c" \
 		$(pkg-config --cflags --libs gstreamer-1.0 gstreamer-base-1.0) -o "$1"
 	./"$1"
 }
