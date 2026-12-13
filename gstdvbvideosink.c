@@ -1161,7 +1161,6 @@ static void gst_dvbvideosink_class_init(GstDVBVideoSinkClass *self)
 	self->get_video_codec = gst_dvbvideosink_get_video_codec;
 }
 
-#define H264_BUFFER_SIZE (64*1024+2048)
 
 /* initialize the new element
  * instantiate pads and add them to element
@@ -1793,6 +1792,208 @@ static int video_write(GstBaseSink *sink, GstDVBVideoSink *self, GstBuffer *buff
 	return retval;
 }
 
+/* The H.264/H.265 parameter sets of the codec_data go in front of the first
+ * frame into the PES header buffer (2048 bytes), next to the header itself. */
+#define PARAM_SETS_MAX 1984
+
+/* The SPS level limit of 4.1 is from the MIPS Broadcom decoders, which
+ * refused higher levels. An ARM decoder plays a level 4.2 stream (1080p60)
+ * as it is, and with the lowered level it plans too small buffers: picture
+ * errors. --with-h264-level41=yes/no forces the limit on or off. The Amlogic
+ * decoder of the DREAMNEXTGEN boxes sizes its buffers by the real level. */
+#if !defined(DREAMNEXTGEN) && (defined(H264_LEVEL41) || (defined(__mips__) && !defined(NO_H264_LEVEL41)))
+#define LIMIT_H264_LEVEL 1
+#endif
+
+static void h264_limit_level(GstDVBVideoSink *self, guint8 *sps, guint len)
+{
+	static const guint8 profile_num[] = { 66, 77, 88, 100 };
+	static const char *profile_str[] = { "baseline", "main", "extended", "high" };
+	guint i;
+	if (len < 4 || (sps[0] & 0x1f) != 7)
+		return;
+	for (i = 0; i < G_N_ELEMENTS(profile_num); i++)
+	{
+		if (sps[1] != profile_num[i])
+			continue;
+#ifdef LIMIT_H264_LEVEL
+		if (sps[3] > 41)
+		{
+			GST_INFO_OBJECT(self, "H264 %s profile@%d.%d patched down to 4.1!", profile_str[i], sps[3] / 10, sps[3] % 10);
+			sps[3] = 41;
+			return;
+		}
+#endif
+		GST_INFO_OBJECT(self, "H264 %s profile@%d.%d", profile_str[i], sps[3] / 10, sps[3] % 10);
+		return;
+	}
+}
+
+/* Appends one parameter set as Annex B NAL unit to out (PARAM_SETS_MAX bytes).
+ * FALSE when it does not fit: it is left out, the others still go. */
+static gboolean param_set_append(GstDVBVideoSink *self, guint8 *out, guint *out_len, const guint8 *nal, guint len)
+{
+	if (*out_len + 4 + len > PARAM_SETS_MAX)
+	{
+		GST_WARNING_OBJECT(self, "parameter set of %u bytes left out, no room (%u used)", len, *out_len);
+		return FALSE;
+	}
+	memcpy(out + *out_len, "\x00\x00\x00\x01", 4);
+	memcpy(out + *out_len + 4, nal, len);
+	*out_len += 4 + len;
+	return TRUE;
+}
+
+/* Copies all SPS and PPS of an avcC record (ISO/IEC 14496-15) as Annex B NAL
+ * units into out and returns their size; nal_len_size gets the size of the
+ * NAL length fields of the frames. A record cut off in the middle keeps the
+ * sets before the cut. -1: not an avcC record. 0: no sets (avc3, they come
+ * in-band). */
+static gint h264_avcc_parse(GstDVBVideoSink *self, const guint8 *data, gsize size, guint8 *out, gint *nal_len_size)
+{
+	guint out_len = 0;
+	gsize pos = 5;
+	gint t;
+	if (size < 7 || data[0] != 1)
+		return -1;
+	*nal_len_size = (data[4] & 0x03) + 1;
+	for (t = 0; t < 2; t++) /* 0: SPS, 1: PPS */
+	{
+		guint count, i;
+		if (pos >= size)
+			break;
+		count = t == 0 ? (data[pos] & 0x1f) : data[pos];
+		pos++;
+		for (i = 0; i < count; i++)
+		{
+			guint len;
+			if (pos + 2 > size)
+			{
+				GST_WARNING_OBJECT(self, "avcC cut off in the %s list", t == 0 ? "SPS" : "PPS");
+				return out_len;
+			}
+			len = data[pos] << 8 | data[pos + 1];
+			pos += 2;
+			if (len > size - pos)
+			{
+				GST_WARNING_OBJECT(self, "avcC %s of %u bytes runs past the end (%" G_GSIZE_FORMAT " left)", t == 0 ? "SPS" : "PPS", len, size - pos);
+				return out_len;
+			}
+			if (len && param_set_append(self, out, &out_len, data + pos, len) && t == 0)
+				h264_limit_level(self, out + out_len - len, len);
+			pos += len;
+		}
+	}
+	GST_INFO_OBJECT(self, "avcC: %u bytes of SPS/PPS, %d byte NAL lengths", out_len, *nal_len_size);
+	return out_len;
+}
+
+/* The same for an hvcC record: the VPS, SPS and PPS arrays. */
+static gint h265_hvcc_parse(GstDVBVideoSink *self, const guint8 *data, gsize size, guint8 *out, gint *nal_len_size)
+{
+	guint out_len = 0;
+	guint arrays, a;
+	gsize pos = 23;
+	if (size < 23)
+		return -1;
+	if (data[0] != 1)
+		GST_WARNING_OBJECT(self, "hvcC version %d, decoding may fail", data[0]);
+	*nal_len_size = (data[21] & 0x03) + 1;
+	arrays = data[22];
+	for (a = 0; a < arrays; a++)
+	{
+		guint nal_type, count, i;
+		if (pos + 3 > size)
+		{
+			GST_WARNING_OBJECT(self, "hvcC cut off in array %u", a);
+			return out_len;
+		}
+		nal_type = data[pos] & 0x3f;
+		count = data[pos + 1] << 8 | data[pos + 2];
+		pos += 3;
+		for (i = 0; i < count; i++)
+		{
+			guint len;
+			if (pos + 2 > size)
+			{
+				GST_WARNING_OBJECT(self, "hvcC cut off in array %u", a);
+				return out_len;
+			}
+			len = data[pos] << 8 | data[pos + 1];
+			pos += 2;
+			if (len > size - pos)
+			{
+				GST_WARNING_OBJECT(self, "hvcC NAL of %u bytes runs past the end (%" G_GSIZE_FORMAT " left)", len, size - pos);
+				return out_len;
+			}
+			/* only VPS, SPS and PPS */
+			if (len && (nal_type == 32 || nal_type == 33 || nal_type == 34))
+				param_set_append(self, out, &out_len, data + pos, len);
+			pos += len;
+		}
+	}
+	GST_INFO_OBJECT(self, "hvcC: %u bytes of VPS/SPS/PPS, %d byte NAL lengths", out_len, *nal_len_size);
+	return out_len;
+}
+
+/* Replaces the NAL length fields of a packetized (avc/hvc) frame by start
+ * codes. Returns the new buffer, with the timestamps and flags of the input,
+ * or NULL to write the input as it is (no complete NAL unit in it). A length
+ * field that runs past the end ends the frame there: the NAL units before it
+ * are passed on. */
+static GstBuffer *nal_lengths_to_startcodes(GstDVBVideoSink *self, GstBuffer *input, const guint8 *data, gsize size)
+{
+	const gint n = self->h264_nal_len_size;
+	const gint sc = n == 4 ? 4 : 3;
+	gsize pos = 0, out_size = 0, end;
+	guint count = 0;
+	GstBuffer *out;
+	GstMapInfo map;
+	guint8 *dest;
+
+	while (pos + n <= size)
+	{
+		gsize len = 0;
+		gint i;
+		for (i = 0; i < n; i++)
+			len = len << 8 | data[pos + i];
+		if (len > size - pos - n)
+			break;
+		out_size += sc + len;
+		pos += n + len;
+		count++;
+	}
+	if (pos != size)
+		GST_WARNING_OBJECT(self, "broken NAL length at %" G_GSIZE_FORMAT " of %" G_GSIZE_FORMAT " bytes, %u NAL units passed on", pos, size, count);
+	if (!count)
+		return NULL;
+	end = pos;
+
+	out = gst_buffer_new_and_alloc(out_size);
+	if (!out || !gst_buffer_map(out, &map, GST_MAP_WRITE))
+	{
+		if (out)
+			gst_buffer_unref(out);
+		return NULL;
+	}
+	dest = map.data;
+	for (pos = 0; pos < end;)
+	{
+		gsize len = 0;
+		gint i;
+		for (i = 0; i < n; i++)
+			len = len << 8 | data[pos + i];
+		pos += n;
+		memcpy(dest, sc == 4 ? "\x00\x00\x00\x01" : "\x00\x00\x01", sc);
+		memcpy(dest + sc, data + pos, len);
+		dest += sc + len;
+		pos += len;
+	}
+	gst_buffer_unmap(out, &map);
+	gst_buffer_copy_into(out, input, GST_BUFFER_COPY_FLAGS | GST_BUFFER_COPY_TIMESTAMPS, 0, -1);
+	return out;
+}
+
 static GstFlowReturn gst_dvbvideosink_render(GstBaseSink *sink, GstBuffer *buffer)
 {
 	GstDVBVideoSink *self = GST_DVBVIDEOSINK(sink);
@@ -1918,80 +2119,20 @@ static GstFlowReturn gst_dvbvideosink_render(GstBaseSink *sink, GstBuffer *buffe
 					{
 						video_write(sink, self, self->codec_data, 0, codec_data_size);
 					}
-					else
+					else if (pes_header_len + codec_data_size <= gst_buffer_get_size(self->pesheader_buffer))
 					{
 						memcpy(pes_header + pes_header_len, codec_data, codec_data_size);
 						pes_header_len += codec_data_size;
 					}
+					else
+					{
+						GST_WARNING_OBJECT(self, "codec_data of %" G_GSIZE_FORMAT " bytes does not fit into the PES header, not sent", codec_data_size);
+					}
 					self->must_send_header = FALSE;
 				}
 			}
-			if (self->codec_type == CT_H264 || self->codec_type == CT_H265)
-			{
-				unsigned int pos = 0;
-				if (self->h264_nal_len_size >= 3)
-				{
-					/* we need to write to the buffer */
-					gst_buffer_unmap(buffer, &map);
-					if (!gst_buffer_is_writable(buffer))
-					{
-						/* buffer is not writable, create a new buffer to which we can write */
-						buffer = tmpbuf = gst_buffer_copy(buffer);
-					}
-					gst_buffer_map(buffer, &map, GST_MAP_READ | GST_MAP_WRITE);
-					original_data = data = map.data;
-					data_len = map.size;
-					while (1)
-					{
-						unsigned int pack_len = 0;
-						int i;
-						for (i = 0; i < self->h264_nal_len_size; i++, pos++)
-						{
-							pack_len <<= 8;
-							pack_len += data[pos];
-							/* replace the lenght field with \x00..\x00\x01 */
-							data[pos] = (i == self->h264_nal_len_size - 1) ? 1 : 0;
-						}
-						if ((pos + pack_len) >= data_len) break;
-						pos += pack_len;
-					}
-				}
-				else
-				{
-					/* length field too small to insert \x00\x00\x01, so we need to copy everything into a second buffer */
-					unsigned char *dest;
-					unsigned int dest_pos = 0;
-					/* TODO: predict needed size, based on data_len and h264_nal_len_size, and number of frames */
-					tmpbuf = gst_buffer_new_and_alloc(H264_BUFFER_SIZE);
-					GstMapInfo tmpmap;
-					gst_buffer_map(tmpbuf, &tmpmap, GST_MAP_READ | GST_MAP_WRITE);
-					dest = tmpmap.data;
-					while (1)
-					{
-						unsigned int pack_len = 0;
-						int i;
-						for (i = 0; i < self->h264_nal_len_size; i++, pos++)
-						{
-							pack_len <<= 8;
-							pack_len += data[pos];
-						}
-						memcpy(dest + dest_pos, "\x00\x00\x01", 3);
-						dest_pos += 3;
-						memcpy(dest + dest_pos, data + pos, pack_len);
-						dest_pos += pack_len;
-						if ((pos + pack_len) >= data_len) break;
-						pos += pack_len;
-					}
-					/* switch to the h264 buffer, where we copied the original render buffer contents */
-					gst_buffer_unmap(buffer, &map);
-					gst_buffer_unmap(tmpbuf, &tmpmap);
-					buffer = tmpbuf;
-					gst_buffer_map(buffer, &map, GST_MAP_READ);
-					original_data = data = map.data;
-					data_len = dest_pos;
-				}
-			}
-			else if (self->codec_type == CT_MPEG4_PART2)
+			/* H.264/H.265: the NAL length fields are replaced below, with or without a PTS */
+			if (self->codec_type == CT_MPEG4_PART2)
 			{
 				if (memcmp(data, "\x00\x00\x01", 3))
 				{
@@ -2033,6 +2174,24 @@ static GstFlowReturn gst_dvbvideosink_render(GstBaseSink *sink, GstBuffer *buffe
 #endif
 			if (self->codec_type == CT_VP6)
 				pes_header[pes_header_len++] = 0;
+		}
+	}
+
+	/* packetized H.264/H.265 (avc, avc3, hvc1, hev1): every frame, also one
+	 * without a PTS (second field, frames of a GStreamer 1.28 TS as avc) and
+	 * one after codec_data that brought no parameter sets (avc3) */
+	if ((self->codec_type == CT_H264 || self->codec_type == CT_H265) && self->h264_nal_len_size > 0)
+	{
+		GstBuffer *annexb = nal_lengths_to_startcodes(self, buffer, data, data_len);
+		if (annexb)
+		{
+			gst_buffer_unmap(buffer, &map);
+			if (tmpbuf)
+				gst_buffer_unref(tmpbuf);
+			buffer = tmpbuf = annexb;
+			gst_buffer_map(buffer, &map, GST_MAP_READ);
+			original_data = data = map.data;
+			data_len = map.size;
 		}
 	}
 
@@ -2338,181 +2497,61 @@ static gboolean gst_dvbvideosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 		self->codec_type = CT_MPEG4_PART2;
 		GST_INFO_OBJECT (self, "MIMETYPE video/x-3ivx -> STREAMTYPE_MPEG4_Part2");
 	}
-	else if (!strcmp (mimetype, "video/x-h264"))
+	else if (!strcmp (mimetype, "video/x-h264") || !strcmp (mimetype, "video/x-h265"))
 	{
+		const gboolean h265 = !strcmp (mimetype, "video/x-h265");
 		const GValue *cd_data = gst_structure_get_value(structure, "codec_data");
-		self->stream_type = STREAMTYPE_MPEG4_H264;
-		self->codec_type = CT_H264;
-		if (cd_data)
+		self->stream_type = h265 ? STREAMTYPE_MPEG4_H265 : STREAMTYPE_MPEG4_H264;
+		self->codec_type = h265 ? CT_H265 : CT_H264;
+		/* 0: Annex B frames, as they are */
+		self->h264_nal_len_size = 0;
+		if (cd_data && GST_VALUE_HOLDS_BUFFER(cd_data))
 		{
-			unsigned char tmp[2048];
-			unsigned int tmp_len = 0;
 			GstBuffer *codec_data = gst_value_get_buffer(cd_data);
-			guint8 *data;
-			gsize cd_len;
-			unsigned int cd_pos = 0;
 			GstMapInfo codecdatamap;
-			gst_buffer_map(codec_data, &codecdatamap, GST_MAP_READ);
-			data = codecdatamap.data;
-			cd_len = codecdatamap.size;
-			GST_INFO_OBJECT (self, "H264 have codec data..!");
-			if (cd_len > 7 && data[0] == 1)
+			if (gst_buffer_map(codec_data, &codecdatamap, GST_MAP_READ))
 			{
-				unsigned short len = (data[6] << 8) | data[7];
-				if (cd_len >= (len + 8))
+				const guint8 *data = codecdatamap.data;
+				gsize cd_len = codecdatamap.size;
+				guint8 *sets = g_malloc(PARAM_SETS_MAX);
+				gint sets_len = -1;
+				gint nal_len_size = 0;
+				if (!h265)
 				{
-					unsigned int i=0;
-					uint8_t profile_num[] = { 66, 77, 88, 100 };
-					uint8_t profile_cmp[2] = { 0x67, 0x00 };
-					const char *profile_str[] = { "baseline", "main", "extended", "high" };
-					memcpy(tmp, "\x00\x00\x00\x01", 4);
-					tmp_len += 4;
-					memcpy(tmp + tmp_len, data + 8, len);
-					for (i = 0; i < 4; ++i)
+					sets_len = h264_avcc_parse(self, data, cd_len, sets, &nal_len_size);
+					if (sets_len < 0)
+						GST_WARNING_OBJECT(self, "H264 codec_data of %" G_GSIZE_FORMAT " bytes is no avcC (version %d), frames taken as Annex B", cd_len, cd_len ? data[0] : -1);
+				}
+				else if (cd_len > 3 && (data[0] || data[1] || data[2] > 1))
+				{
+					/* not an Annex B start code: hvcC */
+					sets_len = h265_hvcc_parse(self, data, cd_len, sets, &nal_len_size);
+					if (sets_len < 0)
 					{
-						profile_cmp[1] = profile_num[i];
-						if (!memcmp(tmp+tmp_len, profile_cmp, 2))
-						{
-							uint8_t level_org = tmp[tmp_len + 3];
-							/* not for the Amlogic decoder, it sizes its buffers by the real level */
-#ifndef DREAMNEXTGEN
-							if (level_org > 0x29)
-							{
-								GST_INFO_OBJECT (self, "H264 %s profile@%d.%d patched down to 4.1!", profile_str[i], level_org / 10 , level_org % 10);
-								tmp[tmp_len+3] = 0x29; // level 4.1
-							}
-							else
-#endif
-							{
-								GST_INFO_OBJECT (self, "H264 %s profile@%d.%d", profile_str[i], level_org / 10 , level_org % 10);
-							}
-							break;
-						}
+						/* too short for the header, but the frames are packetized all the same */
+						GST_WARNING_OBJECT(self, "hvcC of %" G_GSIZE_FORMAT " bytes is too short, assuming 4 byte NAL lengths", cd_len);
+						nal_len_size = 4;
+						sets_len = 0;
 					}
-					tmp_len += len;
-					cd_pos = 8 + len;
-					if (cd_len > (cd_pos + 2))
+				}
+				if (sets_len >= 0)
+				{
+					self->h264_nal_len_size = nal_len_size;
+					if (sets_len > 0)
 					{
-						len = (data[cd_pos + 1] << 8) | data[cd_pos + 2];
-						cd_pos += 3;
-						if ((cd_len >= (cd_pos+len)) && (tmp_len+len+4 < 2048))
-						{
-							memcpy(tmp+tmp_len, "\x00\x00\x00\x01", 4);
-							tmp_len += 4;
-							memcpy(tmp+tmp_len, data+cd_pos, len);
-							tmp_len += len;
-							self->codec_data = gst_buffer_new_and_alloc(tmp_len);
-							gst_buffer_fill(self->codec_data, 0, tmp, tmp_len);
-							self->h264_nal_len_size = (data[4] & 0x03) + 1;
-						}
-						else
-						{
-							GST_WARNING_OBJECT (self, "codec_data too short(4)");
-						}
+						self->codec_data = gst_buffer_new_and_alloc(sets_len);
+						gst_buffer_fill(self->codec_data, 0, sets, sets_len);
 					}
 					else
 					{
-						GST_WARNING_OBJECT (self, "codec_data too short(3)");
+						GST_INFO_OBJECT(self, "no parameter sets in the codec_data, they come in-band");
 					}
 				}
-				else
-				{
-					GST_WARNING_OBJECT (self, "codec_data too short(2)");
-				}
+				g_free(sets);
+				gst_buffer_unmap(codec_data, &codecdatamap);
 			}
-			else if (cd_len <= 7)
-			{
-				GST_WARNING_OBJECT (self, "codec_data too short(1)");
-			}
-			else
-			{
-				GST_WARNING_OBJECT (self, "wrong avcC version %d!", data[0]);
-			}
-			gst_buffer_unmap(codec_data, &codecdatamap);
 		}
-		else
-		{
-			self->h264_nal_len_size = 0;
-		}
-		GST_INFO_OBJECT (self, "MIMETYPE video/x-h264 -> STREAMTYPE_MPEG4_H264");
-	}
-	else if (!strcmp (mimetype, "video/x-h265"))
-	{
-		const GValue *cd_data = gst_structure_get_value(structure, "codec_data");
-		self->stream_type = STREAMTYPE_MPEG4_H265;
-		self->codec_type = CT_H265;
-		if (cd_data)
-		{
-			unsigned char tmp[2048];
-			unsigned int tmp_len = 0;
-			GstBuffer *codec_data = gst_value_get_buffer(cd_data);
-			guint8 *data;
-			gsize cd_len;
-			unsigned int cd_pos = 0;
-			GstMapInfo codecdatamap;
-			gst_buffer_map(codec_data, &codecdatamap, GST_MAP_READ);
-			data = codecdatamap.data;
-			cd_len = codecdatamap.size;
-			GST_INFO_OBJECT (self, "H265 have codec data..!");
-
-			if (cd_len > 3 && (data[0] || data[1] || data[2] > 1)) {
-				if (cd_len > 22) {
-					int i;
-					if (data[0] != 0) {
-						GST_ELEMENT_WARNING (self, STREAM, DECODE, ("Unsupported extra data version %d, decoding may fail", data[0]), (NULL));
-					}
-					self->h264_nal_len_size = (data[21] & 3) + 1;
-					int num_param_sets = data[22];
-					int pos = 23;
-					for (i = 0; i < num_param_sets; i++) {
-						int j;
-						if (pos + 3 > cd_len) {
-							GST_ELEMENT_ERROR (self, STREAM, DECODE, ("Buffer underrun in extra header (%d >= %ld)", pos + 3, cd_len), (NULL));
-							break;
-						}
-						// ignore flags + NAL type (1 byte)
-						int nal_type = data[pos] & 0x3f;
-						int nal_count = data[pos + 1] << 8 | data[pos + 2];
-						pos += 3;
-						for (j = 0; j < nal_count; j++) {
-							if (pos + 2 > cd_len) {
-								GST_ELEMENT_ERROR (self, STREAM, DECODE, ("Buffer underrun in extra nal header (%d >= %ld)", pos + 2, cd_len), (NULL));
-								break;
-							}
-							int nal_size = data[pos] << 8 | data[pos + 1];
-							pos += 2;
-							if (pos + nal_size > cd_len) {
-								GST_ELEMENT_ERROR (self, STREAM, DECODE, ("Buffer underrun in extra nal (%d >= %ld)", pos + 2 + nal_size, cd_len), (NULL));
-								break;
-							}
-							if ((nal_type == 0x20 || nal_type == 0x21 || nal_type == 0x22) && ((tmp_len + 4 + nal_size) < 2048 )) // use only VPS, SPS, PPS nals
-							{
-								memcpy(tmp+tmp_len, "\x00\x00\x00\x01", 4);
-								tmp_len += 4;
-								memcpy(tmp + tmp_len, data + pos, nal_size);
-								tmp_len += nal_size;
-							}
-							else if ((tmp_len + 4 + nal_size) >= 2048)
-							{
-								GST_ELEMENT_WARNING (self, STREAM, DECODE, ("Ignoring nal as tmp buffer is too small tmp_len + nal = %d", tmp_len + 4 + nal_size), (NULL));
-							}
-							pos += nal_size;
-						}
-					}
-				}
-				GST_DEBUG ("Assuming packetized data (%d bytes length)", self->h264_nal_len_size);
-				{
-					self->codec_data = gst_buffer_new_and_alloc(tmp_len);
-					gst_buffer_fill(self->codec_data, 0, tmp, tmp_len);
-				}
-			}
-			gst_buffer_unmap(codec_data, &codecdatamap);
-		}
-		else
-		{
-			self->h264_nal_len_size = 0;
-		}
-		GST_INFO_OBJECT (self, "MIMETYPE video/x-h265 -> STREAMTYPE_MPEG4_H265");
+		GST_INFO_OBJECT (self, "MIMETYPE %s -> %s, %d byte NAL lengths", mimetype, h265 ? "STREAMTYPE_MPEG4_H265" : "STREAMTYPE_MPEG4_H264", self->h264_nal_len_size);
 	}
 	else if (!strcmp (mimetype, "video/x-h263"))
 	{

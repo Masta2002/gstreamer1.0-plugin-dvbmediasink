@@ -145,6 +145,15 @@ if test "$have_h264" = "yes"; then
 	AC_DEFINE([HAVE_H264],[1],[Define to 1 for h264 support])
 fi
 
+AC_ARG_WITH(h264-level41,
+	AS_HELP_STRING([--with-h264-level41],[limit the H.264 SPS level to 4.1, yes, no or auto (MIPS only)]),
+	[h264_level41=$withval],[h264_level41=auto])
+if test "$h264_level41" = "yes"; then
+	AC_DEFINE([H264_LEVEL41],[1],[Define to 1 to limit the H.264 SPS level to 4.1])
+elif test "$h264_level41" = "no"; then
+	AC_DEFINE([NO_H264_LEVEL41],[1],[Define to 1 to never limit the H.264 SPS level])
+fi
+
 AC_ARG_WITH(h263,
 	AS_HELP_STRING([--with-h263],[support h263, yes or no]),
 	[have_h263=$withval],[have_h263=yes])
