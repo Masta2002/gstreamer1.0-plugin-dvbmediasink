@@ -320,8 +320,12 @@ fi
 if test "$machine" == "dms922x"; then
 	AC_DEFINE([DREAMNEXTGEN],[1],[build for the Dream decoder interface of dreamone and dreamtwo])
 fi
-if test "$machine" = "gtcombo" || test "$machine" = "gtxcombo"; then
-	AC_DEFINE([GTXCOMBO],[1],[build for the GTMedia Combo decoder interface])
+AC_ARG_WITH(socfamily,
+	AS_HELP_STRING([--with-socfamily],[SoC family of the machine, e.g. amlogic-sm1]),
+	[socfamily=$withval],[socfamily=])
+dnl The GTX decoder interface belongs to the Amlogic SM1 driver stack, not to one box.
+if test "$socfamily" = "amlogic-sm1" || test "$machine" = "gtcombo" || test "$machine" = "gtxcombo"; then
+	AC_DEFINE([GTXCOMBO],[1],[build for the Amlogic SM1 (GTX) decoder interface])
 	AC_DEFINE([DREAMBOX],[1])
 	AC_DEFINE([DREAMNEXTGEN],[1])
 fi
