@@ -323,9 +323,10 @@ fi
 AC_ARG_WITH(socfamily,
 	AS_HELP_STRING([--with-socfamily],[SoC family of the machine, e.g. amlogic-sm1]),
 	[socfamily=$withval],[socfamily=])
-dnl The GTX decoder interface belongs to the Amlogic SM1 driver stack, not to one box.
-if test "$socfamily" = "amlogic-sm1" || test "$machine" = "gtcombo" || test "$machine" = "gtxcombo"; then
-	AC_DEFINE([GTXCOMBO],[1],[build for the Amlogic SM1 (GTX) decoder interface])
+dnl The GTX decoder interface belongs to the Amlogic linux-gtx driver stack, not to one box:
+dnl SM1 (S905X3) and SC2 (S905X4) share it.
+if test "$socfamily" = "amlogic-sm1" || test "$socfamily" = "amlogic-sc2" || test "$machine" = "gtcombo" || test "$machine" = "gtxcombo"; then
+	AC_DEFINE([GTXCOMBO],[1],[build for the Amlogic SM1/SC2 (GTX) decoder interface])
 	AC_DEFINE([DREAMBOX],[1])
 	AC_DEFINE([DREAMNEXTGEN],[1])
 fi
