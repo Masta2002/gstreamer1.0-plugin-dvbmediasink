@@ -264,6 +264,13 @@ if test "$have_vb9" = "yes"; then
 	AC_DEFINE([HAVE_VB9],[1],[Define to 1 for VB9 support])
 fi
 
+AC_ARG_WITH(av1,
+	AS_HELP_STRING([--with-av1],[support AV1 on the Dream/GTX decoder interface, yes or no]),
+	[have_av1=$withval],[have_av1=no])
+if test "$have_av1" = "yes"; then
+	AC_DEFINE([HAVE_AV1],[1],[Define to 1 for AV1 support])
+fi
+
 AC_ARG_WITH(spark,
 	AS_HELP_STRING([--with-spark],[support SPARK , yes or no]),
 	[have_spark=$withval],[have_spark=no])

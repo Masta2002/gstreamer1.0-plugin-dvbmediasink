@@ -85,7 +85,8 @@ typedef enum {
 	CT_MJPEG = 13,
 	CT_REAL = 14,
 	CT_AVS = 15,
-	CT_AVS2 = 16
+	CT_AVS2 = 16,
+	CT_AV1 = 17
 } t_codec_type;
 #if defined(DREAMBOX)
 typedef enum {
@@ -111,6 +112,9 @@ typedef enum {
 	STREAMTYPE_AVS = 7,
 	STREAMTYPE_AVS2 = 15,
 	STREAMTYPE_REAL = 31,
+#endif
+#if defined(DREAMNEXTGEN) && defined(HAVE_AV1)
+	STREAMTYPE_AV1 = 24,
 #endif
 } t_stream_type;
 #endif
