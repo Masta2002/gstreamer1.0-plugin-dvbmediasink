@@ -262,6 +262,13 @@ static gboolean dream_codec(GstDVBVideoSink *self, int *streamtype, uint32_t *fo
 		*streamtype = 15;
 		*format = 0;
 		return TRUE;
+#if defined(DREAMNEXTGEN) && defined(HAVE_AV1)
+	case CT_AV1:
+		/* no Enigma2 stream type exists for AV1: 24 is the GTX player's */
+		*streamtype = 24;
+		*format = 18;
+		return TRUE;
+#endif
 	default:
 		/* set_caps leaves the codec type of DivX 5/6 alone */
 		if (self->stream_type != STREAMTYPE_DIVX5)
@@ -276,7 +283,7 @@ static gboolean dream_codec(GstDVBVideoSink *self, int *streamtype, uint32_t *fo
 static gboolean dream_raw_codec(GstDVBVideoSink *self)
 {
 	return self->codec_type == CT_VP9 || self->codec_type == CT_DIVX311 || self->codec_type == CT_VC1 || self->codec_type == CT_VC1_SM ||
-		self->codec_type == CT_MJPEG || self->codec_type == CT_REAL;
+		self->codec_type == CT_MJPEG || self->codec_type == CT_REAL || self->codec_type == CT_AV1;
 }
 
 static gboolean dream_setup(GstDVBVideoSink *self, GstStructure *structure)
@@ -705,6 +712,53 @@ static gboolean dream_frame_vp9(GByteArray *frame, const guint8 *data, gsize siz
 	return TRUE;
 }
 
+/* AV1: every OBU of a temporal unit (low overhead format, with size fields) as
+ * its own AMLV packet, its size again in front as four LEB128 bytes, the way
+ * the Amlogic V4L2 adapter (vdec_av1_if.c) feeds the decoder */
+static gboolean dream_frame_av1(GByteArray *frame, const guint8 *data, gsize size)
+{
+	gsize pos = 0;
+	while (pos < size)
+	{
+		guint8 header = data[pos];
+		gsize header_size = (header & 0x04) ? 2 : 1, payload = 0, length, obu;
+		guint i, shift = 0;
+		guint8 leb[4];
+		/* forbidden bit set or no size field: not low overhead format */
+		if ((header & 0x80) || !(header & 0x02))
+			return FALSE;
+		for (i = 0; i < 8; i++)
+		{
+			guint8 b;
+			if (pos + header_size + i >= size)
+				return FALSE;
+			b = data[pos + header_size + i];
+			payload |= (gsize)(b & 0x7f) << shift;
+			shift += 7;
+			if (!(b & 0x80))
+				break;
+		}
+		if (i == 8)
+			return FALSE;
+		length = header_size + i + 1 + payload;
+		if (length > size - pos)
+			return FALSE;
+		obu = length + 4;
+		dream_append_be32(frame, obu + 4);
+		dream_append_be32(frame, ~(guint32)(obu + 4));
+		dream_append_be32(frame, 1);
+		g_byte_array_append(frame, (const guint8 *)"AMLV", 4);
+		leb[0] = (obu & 0x7f) | 0x80;
+		leb[1] = ((obu >> 7) & 0x7f) | 0x80;
+		leb[2] = ((obu >> 14) & 0x7f) | 0x80;
+		leb[3] = (obu >> 21) & 0x7f;
+		g_byte_array_append(frame, leb, sizeof(leb));
+		g_byte_array_append(frame, data + pos, length);
+		pos += length;
+	}
+	return TRUE;
+}
+
 /* WMV9 packet header: 24 bit length split by 0x88 escapes, checksum twice */
 static void dream_wmv_packet(GByteArray *frame, guint8 type, gsize length)
 {
@@ -776,6 +830,20 @@ static GstFlowReturn dream_render_raw(GstDVBVideoSink *self, GstBuffer *buffer)
 			g_byte_array_append(frame, headers.data, headers.size);
 		g_byte_array_append(frame, map.data, map.size);
 		break;
+	case CT_AV1:
+	{
+		/* the decoder starts a picture at a temporal delimiter, which MP4 and
+		 * Matroska leave out (IVF and transport streams carry it) */
+		static const guint8 td[] = { 0x12, 0x00 };
+		if (((map.data[0] >> 3) & 0x0f) != 2)
+			dream_frame_av1(frame, td, sizeof(td));
+		/* av1C: four bytes of fields, then the configuration OBUs (sequence header) */
+		if (self->must_send_header && headers.size > 4)
+			ok = dream_frame_av1(frame, headers.data + 4, headers.size - 4);
+		if (ok)
+			ok = dream_frame_av1(frame, map.data, map.size);
+		break;
+	}
 	default: /* CT_VC1 */
 	{
 		gboolean startcode = map.size >= 3 && !memcmp(map.data, "\x00\x00\x01", 3);
@@ -942,6 +1010,11 @@ GST_STATIC_PAD_TEMPLATE (
 		VIDEO_CAPS ", rmversion = (int) { 3, 4 }; "
 	"video/x-cavs; "
 	"video/x-avs2; "
+#endif
+#if defined(DREAMNEXTGEN) && defined(HAVE_AV1)
+	"video/x-av1, "
+		"stream-format = (string) obu-stream, alignment = (string) tu, "
+		VIDEO_CAPS "; "
 #endif
 	)
 );
@@ -2587,6 +2660,14 @@ static gboolean gst_dvbvideosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 		self->stream_type = STREAMTYPE_AVS2;
 		self->codec_type = CT_AVS2;
 		GST_INFO_OBJECT (self, "MIMETYPE video/x-avs2 -> STREAMTYPE_AVS2");
+	}
+#endif
+#if defined(DREAMNEXTGEN) && defined(HAVE_AV1)
+	else if (!strcmp (mimetype, "video/x-av1"))
+	{
+		self->stream_type = STREAMTYPE_AV1;
+		self->codec_type = CT_AV1;
+		GST_INFO_OBJECT (self, "MIMETYPE video/x-av1 -> STREAMTYPE_AV1");
 	}
 #endif
 
