@@ -604,6 +604,11 @@ static gint64 gst_dvbaudiosink_get_decoder_time(GstDVBAudioSink *self)
 	{
 		cur = self->lastpts;
 	}
+	/* Some decoders never report a PTS, e.g. for PCM decoded in software (Opus,
+	 * Vorbis, FLAC). Say so instead of reporting position zero, so the caller can
+	 * take the position from the video sink. */
+	if (!cur)
+		return GST_CLOCK_TIME_NONE;
 	cur *= 11111;
 	// timestamp_offset is a gstreamer nanoseconds var
 	cur -= self->timestamp_offset;
