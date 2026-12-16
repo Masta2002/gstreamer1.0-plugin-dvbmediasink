@@ -720,7 +720,8 @@ static gboolean dream_frame_av1(GByteArray *frame, const guint8 *data, gsize siz
 	while (pos < size)
 	{
 		guint8 header = data[pos];
-		gsize header_size = (header & 0x04) ? 2 : 1, payload = 0, length, obu;
+		gsize header_size = (header & 0x04) ? 2 : 1, length, obu;
+		guint64 payload = 0;
 		guint i, shift = 0;
 		guint8 leb[4];
 		/* forbidden bit set or no size field: not low overhead format */
@@ -732,16 +733,17 @@ static gboolean dream_frame_av1(GByteArray *frame, const guint8 *data, gsize siz
 			if (pos + header_size + i >= size)
 				return FALSE;
 			b = data[pos + header_size + i];
-			payload |= (gsize)(b & 0x7f) << shift;
+			payload |= (guint64)(b & 0x7f) << shift;
 			shift += 7;
 			if (!(b & 0x80))
 				break;
 		}
-		if (i == 8)
+		/* the size must fit the rest of the buffer and, with the four bytes in
+		 * front, the four LEB128 bytes of the packet; checked before the sum,
+		 * which would wrap with a 32-bit gsize */
+		if (i == 8 || payload > size - pos - header_size - i - 1 || payload > 0x0fffff00)
 			return FALSE;
-		length = header_size + i + 1 + payload;
-		if (length > size - pos)
-			return FALSE;
+		length = header_size + i + 1 + (gsize)payload;
 		obu = length + 4;
 		dream_append_be32(frame, obu + 4);
 		dream_append_be32(frame, ~(guint32)(obu + 4));
