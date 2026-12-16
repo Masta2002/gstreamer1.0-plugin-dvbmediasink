@@ -43,7 +43,7 @@ int flv2mpeg4_prepare_extra_data(flv2mpeg4_CTX *ctx);
 void flv2mpeg4_release_ctx(flv2mpeg4_CTX **pub_ctx);
 /* ITU-T H.263 baseline input instead of Sorenson Spark */
 void flv2mpeg4_set_h263(flv2mpeg4_CTX *ctx, int itu);
-/* the coded size from a picture header, the buffer needs 4 bytes of padding */
+/* the coded size from a picture header; the buffer needs no padding */
 int flv2mpeg4_picture_size(int itu, const uint8_t *buf, uint32_t size, int *width, int *height);
 
 #endif // FLV_2_MPEG4_H

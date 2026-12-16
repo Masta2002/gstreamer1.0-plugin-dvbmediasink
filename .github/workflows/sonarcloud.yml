@@ -1,0 +1,105 @@
+name: SonarCloud
+
+# CI-based analysis on SonarCloud (sonarcloud.io, free for public
+# repositories), as in exteplayer3, ServiceApp and gstplayer2: the C analysis
+# gets the real compile commands of an autotools build (Vu+ 4K
+# configuration) under SonarSource's build wrapper.
+#
+# Off until it is set up:
+#   1. sonarcloud.io -> import this repository; Administration -> Analysis
+#      Method: turn Automatic Analysis off (both at once make the scan fail)
+#   2. GitHub repository settings:
+#        secret   SONAR_TOKEN          token of the SonarCloud account
+#        variable SONAR_ORGANIZATION   key of the organization
+#        variable SONAR_PROJECT_KEY    key of the project
+#                                      (the README badges expect
+#                                      oe-alliance_gstreamer1.0-plugin-dvbmediasink;
+#                                      another key: change them too)
+# Without them the analysis is skipped with a notice and the run stays
+# green. Pull requests from forks get no secrets from GitHub, so for them
+# the analysis is skipped as well. Scope: sonar-project.properties.
+
+on:
+  push:
+    branches: [openatv-dev, 8.0-next]
+  pull_request:
+    branches: [openatv-dev, 8.0-next]
+  workflow_dispatch:
+
+concurrency:
+  group: sonarcloud-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Settings check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+    - name: SONAR_TOKEN, SONAR_ORGANIZATION and SONAR_PROJECT_KEY set?
+      id: check
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+        SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+      run: |
+        missing=""
+        [ -n "$SONAR_TOKEN" ] || missing="$missing secret SONAR_TOKEN,"
+        [ -n "$SONAR_ORGANIZATION" ] || missing="$missing variable SONAR_ORGANIZATION,"
+        [ -n "$SONAR_PROJECT_KEY" ] || missing="$missing variable SONAR_PROJECT_KEY,"
+        if [ -z "$missing" ]; then
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+        else
+          missing=${missing%,}
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          echo "::notice title=SonarCloud analysis skipped::Not set:$missing"
+          echo "SonarCloud CI analysis skipped, not set:$missing" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+  analysis:
+    name: Build and analyse
+    needs: check
+    if: needs.check.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      BUILD_WRAPPER_OUT_DIR: /home/runner/bw-output
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        # full history: blame data and detection of new code
+        fetch-depth: 0
+
+    - name: Install packages
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q build-essential autoconf automake libtool pkg-config \
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libdca-dev linux-libc-dev
+
+    - name: Install the build wrapper
+      uses: SonarSource/sonarqube-scan-action/install-build-wrapper@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
+
+    - name: Build under the build wrapper
+      run: |
+        autoreconf --force --install
+        ./configure --with-machine=vuuno4kse --with-dtsdownmix --with-dts --with-pcm --with-eac3 \
+          --with-amr --with-wmv --with-vb6 --with-vb8 --with-vb9 --with-spark --with-h265 \
+          CPPFLAGS="-include $PWD/.github/ci/dvb_compat.h"
+        build-wrapper-linux-x86-64 --out-dir "$BUILD_WRAPPER_OUT_DIR" make -j"$(nproc)"
+
+    - name: SonarCloud scan
+      uses: SonarSource/sonarqube-scan-action@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      with:
+        args: >
+          --define sonar.organization=${{ vars.SONAR_ORGANIZATION }}
+          --define sonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+          --define sonar.cfamily.compile-commands=${{ env.BUILD_WRAPPER_OUT_DIR }}/compile_commands.json

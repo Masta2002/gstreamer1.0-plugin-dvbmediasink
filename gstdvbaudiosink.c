@@ -75,10 +75,7 @@
 
 #include "common.h"
 #include "gstdvbaudiosink.h"
-#include "gstdvbsink-marshal.h"
-#ifdef DREAMBOX
 #include "dtsframe.h"
-#endif
 
 GST_DEBUG_CATEGORY_STATIC(dvbaudiosink_debug);
 #define GST_CAT_DEFAULT dvbaudiosink_debug
@@ -189,6 +186,15 @@ static guint gst_dvbaudiosink_signals[LAST_SIGNAL] = { 0 };
 		"framed =(boolean) true; "
 #endif
 
+/*
+ * TrueHD as the demuxer frames it, for decoders that take the access
+ * units as they are in a PES (the WeTek Play2 decodes them in software).
+ */
+#define TRUEHDCAPS \
+		"audio/x-true-hd; "
+/* no bypass value of its own in the driver API; the decoder probes it */
+#define AUDIOTYPE_TRUEHD ((t_audio_type)0x12)
+
 #define WMACAPS \
 		"audio/x-wma; " \
 
@@ -197,12 +203,26 @@ static guint gst_dvbaudiosink_signals[LAST_SIGNAL] = { 0 };
 		"rate = (int) {8000, 16000}, channels = (int) 1; "
 
 #define XRAW "audio/x-raw"
-#if defined(DREAMBOX) || defined(MAX_PCMRATE_48K)
+#ifdef GTXCOMBO
+#define PCMCAPS \
+		"audio/x-raw, " \
+		"format = (string) { "GST_AUDIO_NE(S32)", "GST_AUDIO_NE(S24)", "GST_AUDIO_NE(S16)", U8 }, " \
+		"layout = (string) interleaved, " \
+		"rate = (int) [ 1, 48000 ], " "channels = (int) [ 1, 2 ]; "
+#elif defined(DREAMBOX) || defined(MAX_PCMRATE_48K)
 #define PCMCAPS \
 		"audio/x-raw, " \
 		"format = (string) { "GST_AUDIO_NE(S32)", "GST_AUDIO_NE(S24)", "GST_AUDIO_NE(S16)", S8, "GST_AUDIO_NE(U32)", "GST_AUDIO_NE(U24)", "GST_AUDIO_NE(U16)", U8 }, " \
 		"layout = (string) { interleaved, non-interleaved }, " \
 		"rate = (int) [ 1, 48000 ], " "channels = (int) [ 1, 2 ]; "
+#elif defined(HAVE_MULTICHANNEL_PCM)
+/* the decoder keeps up to eight channels (multi-channel PCM over HDMI) or
+ * downmixes them itself; interleaved only, it takes no planar PCM */
+#define PCMCAPS \
+		"audio/x-raw, " \
+		"format = (string) { "GST_AUDIO_NE(S32)", "GST_AUDIO_NE(S24)", "GST_AUDIO_NE(S16)", S8, "GST_AUDIO_NE(U32)", "GST_AUDIO_NE(U24)", "GST_AUDIO_NE(U16)", U8 }, " \
+		"layout = (string) interleaved, " \
+		"rate = (int) [ 1, MAX ], " "channels = (int) [ 1, 8 ]; "
 #else
 #define PCMCAPS \
 		"audio/x-raw, " \
@@ -211,19 +231,20 @@ static guint gst_dvbaudiosink_signals[LAST_SIGNAL] = { 0 };
 		"rate = (int) [ 1, MAX ], " "channels = (int) [ 1, 2 ]; "
 #endif
 
-static GstStaticPadTemplate sink_factory =
-GST_STATIC_PAD_TEMPLATE(
-	"sink",
-	GST_PAD_SINK,
-	GST_PAD_ALWAYS,
-	GST_STATIC_CAPS(
+static const char sink_caps_str[] =
 		MPEGCAPS 
 		AC3CAPS
+#ifdef GTXCOMBO
+		"audio/x-ac4; "
+#endif
 #ifdef HAVE_EAC3
 		EAC3CAPS
 #endif
 #ifdef HAVE_DTS
 		DTSCAPS
+#endif
+#ifdef HAVE_TRUEHD
+		TRUEHDCAPS
 #endif
 #ifdef HAVE_LPCM
 		LPCMCAPS
@@ -237,7 +258,14 @@ GST_STATIC_PAD_TEMPLATE(
 #ifdef HAVE_PCM
 		PCMCAPS
 #endif
-	)
+		;
+
+static GstStaticPadTemplate sink_factory =
+GST_STATIC_PAD_TEMPLATE(
+	"sink",
+	GST_PAD_SINK,
+	GST_PAD_ALWAYS,
+	GST_STATIC_CAPS(sink_caps_str)
 );
 
 #define AUDIO_ENCODING_UNKNOWN  0xFF
@@ -354,7 +382,7 @@ static void gst_dvbaudiosink_class_init(GstDVBAudioSinkClass *self)
 		G_TYPE_FROM_CLASS(self),
 		G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION,
 		G_STRUCT_OFFSET(GstDVBAudioSinkClass, get_decoder_time),
-		NULL, NULL, gst_dvbsink_marshal_INT64__VOID, G_TYPE_INT64, 0);
+		NULL, NULL, NULL, G_TYPE_INT64, 0);
 
 	self->get_decoder_time = gst_dvbaudiosink_get_decoder_time;
 
@@ -387,6 +415,7 @@ static void gst_dvbaudiosink_init(GstDVBAudioSink *self)
 	self->playing = self->flushing = self->unlocking = self->paused = self->first_paused = FALSE;
 	self->pts_written = self->using_dts_downmix = self->synchronized = self->dts_cd = FALSE;
 	self->lastpts = 0;
+	self->written_end = -1;
 	self->timestamp_offset = 0;
 	self->queue = NULL;
 	self->fd = -1;
@@ -499,10 +528,16 @@ static void gst_dvbaudiosink_get_property (GObject * object, guint prop_id, GVal
 			GST_OBJECT_UNLOCK(self);
 			break;
 		case PROP_SYNC:
+#ifdef GTXCOMBO
+		case PROP_SYNC_E2PLAYER:
+#endif
 			g_value_set_boolean(value, gst_base_sink_get_sync(GST_BASE_SINK(object)));
 			GST_INFO_OBJECT(self, "Requested by other element SYNC VALUE = %s", g_value_get_boolean(value) ? "TRUE" : "FALSE");
 			break;
 		case PROP_ASYNC:
+#ifdef GTXCOMBO
+		case PROP_ASYNC_E2PLAYER:
+#endif
 			g_value_set_boolean(value, gst_base_sink_is_async_enabled(GST_BASE_SINK(object)));
 			GST_INFO_OBJECT(self, "Requested by other element ASYNC VALUE = %s", g_value_get_boolean(value) ? "TRUE" : "FALSE");
 			break;
@@ -569,6 +604,11 @@ static gint64 gst_dvbaudiosink_get_decoder_time(GstDVBAudioSink *self)
 	{
 		cur = self->lastpts;
 	}
+	/* Some decoders never report a PTS, e.g. for PCM decoded in software (Opus,
+	 * Vorbis, FLAC). Say so instead of reporting position zero, so the caller can
+	 * take the position from the video sink. */
+	if (!cur)
+		return GST_CLOCK_TIME_NONE;
 	cur *= 11111;
 	// timestamp_offset is a gstreamer nanoseconds var
 	cur -= self->timestamp_offset;
@@ -599,6 +639,9 @@ static GstCaps *gst_dvbaudiosink_get_caps(GstBaseSink *basesink, GstCaps *filter
 	GstCaps *caps = gst_caps_from_string(
 		MPEGCAPS 
 		AC3CAPS
+#ifdef GTXCOMBO
+		"audio/x-ac4; "
+#endif
 #ifdef HAVE_EAC3
 		EAC3CAPS
 #endif
@@ -613,6 +656,9 @@ static GstCaps *gst_dvbaudiosink_get_caps(GstBaseSink *basesink, GstCaps *filter
 #endif
 #ifdef HAVE_PCM
 		PCMCAPS
+#endif
+#ifdef HAVE_TRUEHD
+		TRUEHDCAPS
 #endif
 	);
 
@@ -636,13 +682,161 @@ static GstCaps *gst_dvbaudiosink_get_caps(GstBaseSink *basesink, GstCaps *filter
 	return caps;
 }
 
+/*
+ * Some drivers pass DTS-HD MA and DTS:X through in full only in their
+ * DTS-HD mode (bypass mode 0x10); in plain DTS mode (2) they send the core
+ * alone.  The caps do not say whether a stream carries the HD extension, so
+ * for DTS the decoder is not started from set_caps but on the first frame,
+ * in the mode that frame calls for.
+ *
+ * Only where the driver's DTS-HD mode is known to cope with a receiver that
+ * has no DTS-HD: the drivers with /proc/stb/audio/dtshd (e.g. the Vu+ Duo 4K
+ * Lite's dvb.ko / nexus.ko, GigaBlue), and the dvb-bcm7444.ko of the Vu+
+ * Ultimo 4K and Duo 4K SE, which oe-alliance-core patches for this
+ * (vendor-driver-fixes, patch_dvb_bcm7444_audio.py).  An unpatched
+ * dvb-bcm7444.ko would give such a receiver no sound at all, so everything
+ * else stays on plain DTS.
+ *
+ * The box is read at run time: the shared machines of oe-alliance-core
+ * 6.0-next build the Ultimo 4K together with the Solo 4K (vu7376) and the
+ * Duo 4K SE together with the Duo 4K (vu7376duo), whose drivers are not
+ * patched, so the machine name of the build cannot tell them apart.
+ */
+static gboolean gst_dvbaudiosink_dts_hd_mode_usable(void)
+{
+#if defined(DREAMBOX)
+	/* Dreambox: DTS is handled by gst_dvbaudiosink_dts_buffer() */
+	return FALSE;
+#else
+	char model[32] = "";
+	FILE *f;
+
+	if (access("/proc/stb/audio/dtshd", F_OK) == 0)
+		return TRUE;
+	f = fopen("/proc/stb/info/vumodel", "r");
+	if (f)
+	{
+		if (fgets(model, sizeof(model), f))
+			model[strcspn(model, "\r\n")] = '\0';
+		fclose(f);
+	}
+	return !strcmp(model, "ultimo4k") || !strcmp(model, "duo4kse");
+#endif
+}
+
+static gboolean gst_dvbaudiosink_dts_start(GstDVBAudioSink *self, GstBuffer *buffer)
+{
+	GstMapInfo map;
+	gboolean hd = FALSE;
+	self->dts_start_pending = FALSE;
+	if (gst_buffer_map(buffer, &map, GST_MAP_READ))
+	{
+		hd = dvb_dts_has_hd_extension(map.data, map.size);
+		gst_buffer_unmap(buffer, &map);
+	}
+	self->bypass = hd ? AUDIOTYPE_DTS_HD : AUDIOTYPE_DTS;
+	GST_INFO_OBJECT(self, "DTS %s, set bypass 0x%02x", hd ? "with HD extension" : "core only", self->bypass);
+	if (self->fd < 0 || ioctl(self->fd, AUDIO_SET_BYPASS_MODE, self->bypass) < 0)
+	{
+		GST_ELEMENT_ERROR(self, STREAM, TYPE_NOT_FOUND,(NULL),("hardware decoder can't be set to bypass mode 0x%02x", self->bypass));
+		return FALSE;
+	}
+	ioctl(self->fd, AUDIO_PLAY);
+	/* the state change to PLAYING may have gone by with nothing to continue */
+	if (!self->paused)
+		ioctl(self->fd, AUDIO_CONTINUE);
+	self->playing = TRUE;
+
+	GST_OBJECT_LOCK(self);
+	gst_dvbaudiosink_apply_audio_channel(self, self->audio_channel);
+	GST_OBJECT_UNLOCK(self);
+	return TRUE;
+}
+
+typedef struct
+{
+	const guint8 *data;
+	gsize size;
+	gsize bit;
+} asc_reader;
+
+static gboolean asc_bits(asc_reader *r, guint n, guint32 *value)
+{
+	guint32 v = 0;
+	if (r->bit + n > r->size * 8)
+		return FALSE;
+	while (n--)
+	{
+		v = (v << 1) | ((r->data[r->bit >> 3] >> (7 - (r->bit & 7))) & 1);
+		r->bit++;
+	}
+	*value = v;
+	return TRUE;
+}
+
+static gboolean asc_object_type(asc_reader *r, guint32 *aot)
+{
+	guint32 ext;
+	if (!asc_bits(r, 5, aot))
+		return FALSE;
+	if (*aot == 31)
+	{
+		if (!asc_bits(r, 6, &ext))
+			return FALSE;
+		*aot = 32 + ext;
+	}
+	return TRUE;
+}
+
+static gboolean asc_rate_index(asc_reader *r, guint32 *rate_idx)
+{
+	static const guint32 rates[] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
+	guint32 rate, i, best = 0;
+	if (!asc_bits(r, 4, rate_idx))
+		return FALSE;
+	if (*rate_idx != 15)
+		return *rate_idx < G_N_ELEMENTS(rates);
+	/* an explicit rate: ADTS only knows the table, take the nearest */
+	if (!asc_bits(r, 24, &rate))
+		return FALSE;
+	for (i = 1; i < G_N_ELEMENTS(rates); i++)
+	{
+		if (ABS((gint64)rates[i] - rate) < ABS((gint64)rates[best] - rate))
+			best = i;
+	}
+	*rate_idx = best;
+	return TRUE;
+}
+
+/* AudioSpecificConfig (ISO 14496-3 1.6.2.1) to the values of an ADTS header.
+ * HE-AAC (SBR, PS) gives the AAC core: the decoder finds SBR/PS implicitly. */
+static gboolean aac_parse_asc(const guint8 *data, gsize size, guint32 *profile, guint32 *rate_idx, guint32 *channels)
+{
+	asc_reader r = { data, size, 0 };
+	guint32 aot, ext_rate_idx;
+	if (!asc_object_type(&r, &aot) || !asc_rate_index(&r, rate_idx) || !asc_bits(&r, 4, channels))
+		return FALSE;
+	if (aot == 5 || aot == 29)
+	{
+		if (!asc_rate_index(&r, &ext_rate_idx) || !asc_object_type(&r, &aot))
+			return FALSE;
+	}
+	/* ADTS carries the profile in 2 bits: AAC Main, LC, SSR, LTP */
+	*profile = (aot >= 1 && aot <= 4) ? aot - 1 : 1;
+	return TRUE;
+}
+
 static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 {
 	GstDVBAudioSink *self = GST_DVBAUDIOSINK(basesink);
 	GstStructure *structure = gst_caps_get_structure(caps, 0);
 	const char *type = gst_structure_get_name(structure);
 	t_audio_type previous_bypass = self->bypass;
+#ifdef GTXCOMBO
+	self->ac4_raw = FALSE;
+#endif
 	self->bypass = AUDIOTYPE_UNKNOWN;
+	self->dts_start_pending = FALSE;
 
 	self->skip = 0;
 	self->aac_adts_header_valid = FALSE;
@@ -682,12 +876,14 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 			case 2:
 			case 4:
 			{
-				/* hack on sometimes wrong caps reparse by hls stream */
-				if(!self->audio_stream_type)
-					self->audio_stream_type = gst_structure_get_string(structure, "stream-type");
+				/* hack on sometimes wrong caps reparse by hls stream: the first
+				 * stream type stays (a copy, the caps it came from go away) */
 				if (!self->audio_stream_type)
 				{
-					self->audio_stream_type = gst_structure_get_string(structure, "stream-format");
+					const gchar *stream_type = gst_structure_get_string(structure, "stream-type");
+					if (!stream_type)
+						stream_type = gst_structure_get_string(structure, "stream-format");
+					self->audio_stream_type = g_strdup(stream_type);
 				}
 				if (self->audio_stream_type && !strcmp(self->audio_stream_type, "adts"))
 				{
@@ -707,15 +903,27 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 				{
 					const GValue *codec_data = gst_structure_get_value(structure, "codec_data");
 					GST_INFO_OBJECT(self, "MIMETYPE %s version %d(AAC-RAW)", type, mpegversion);
-					if (codec_data)
+					guint32 profile = 1, rate_idx = 0, channels = 0;
+					gboolean asc_ok = FALSE;
+					if (codec_data && G_VALUE_HOLDS(codec_data, GST_TYPE_BUFFER))
 					{
-						guint8 h[2];
-						gst_buffer_extract(gst_value_get_buffer(codec_data), 0, h, sizeof(h));
-						guint8 obj_type =h[0] >> 3;
-						guint8 rate_idx =((h[0] & 0x7) << 1) |((h[1] & 0x80) >> 7);
-						guint8 channels =(h[1] & 0x78) >> 3;
-						GST_INFO_OBJECT(self, "have codec data -> obj_type = %d, rate_idx = %d, channels = %d\n",
-							obj_type, rate_idx, channels);
+						GstMapInfo ascmap;
+						if (gst_buffer_map(gst_value_get_buffer(codec_data), &ascmap, GST_MAP_READ))
+						{
+							asc_ok = aac_parse_asc(ascmap.data, ascmap.size, &profile, &rate_idx, &channels);
+							gst_buffer_unmap(gst_value_get_buffer(codec_data), &ascmap);
+						}
+						if (!asc_ok)
+							GST_WARNING_OBJECT(self, "AAC codec data not understood, header from the caps");
+					}
+					if (asc_ok)
+					{
+						/* channel configuration 0 (a program config element): the caps know the count */
+						gint caps_channels;
+						if (!channels && gst_structure_get_int(structure, "channels", &caps_channels) && caps_channels > 0 && caps_channels <= 6)
+							channels = caps_channels;
+						GST_INFO_OBJECT(self, "have codec data -> profile = %u, rate_idx = %u, channels = %u",
+							profile, rate_idx, channels);
 						/* Sync point over a full byte */
 						self->aac_adts_header[0] = 0xFF;
 						/* Sync point continued over first 4 bits + static 4 bits
@@ -724,7 +932,7 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 						if (mpegversion == 2)
 							self->aac_adts_header[1] |= 8;
 						/* Object type over first 2 bits */
-						self->aac_adts_header[2] = (obj_type - 1) << 6;
+						self->aac_adts_header[2] = profile << 6;
 						/* rate index over next 4 bits */
 						self->aac_adts_header[2] |= rate_idx << 2;
 						/* channels over last 2 bits */
@@ -735,19 +943,19 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 					}
 					else
 					{
-						gint rate, channels, rate_idx = 0, obj_type = 1; // hardcoded yet.. hopefully this works every time ;)
+						gint caps_rate, caps_channels, caps_rate_idx = 0, obj_type = 1; // hardcoded yet.. hopefully this works every time ;)
 						GST_INFO_OBJECT(self, "no codec data");
-						if (gst_structure_get_int(structure, "rate", &rate) && gst_structure_get_int(structure, "channels", &channels))
+						if (gst_structure_get_int(structure, "rate", &caps_rate) && gst_structure_get_int(structure, "channels", &caps_channels))
 						{
-							guint samplingrates[] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 0 };
+							const guint samplingrates[] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 0 };
 							do
 							{
-								if (samplingrates[rate_idx] == rate) break;
-								++rate_idx;
-							} while (samplingrates[rate_idx]);
-							if (samplingrates[rate_idx])
+								if (samplingrates[caps_rate_idx] == caps_rate) break;
+								++caps_rate_idx;
+							} while (samplingrates[caps_rate_idx]);
+							if (samplingrates[caps_rate_idx])
 							{
-								GST_INFO_OBJECT(self, "mpegversion %d, channels %d, rate %d, rate_idx %d\n", mpegversion, channels, rate, rate_idx);
+								GST_INFO_OBJECT(self, "mpegversion %d, channels %d, rate %d, rate_idx %d\n", mpegversion, caps_channels, caps_rate, caps_rate_idx);
 								/* Sync point over a full byte */
 								self->aac_adts_header[0] = 0xFF;
 								/* Sync point continued over first 4 bits + static 4 bits
@@ -757,11 +965,11 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 								/* Object type over first 2 bits */
 								self->aac_adts_header[2] = obj_type << 6;
 								/* rate index over next 4 bits */
-								self->aac_adts_header[2] |= rate_idx << 2;
+								self->aac_adts_header[2] |= caps_rate_idx << 2;
 								/* channels over last 2 bits */
-								self->aac_adts_header[2] |=(channels & 0x4) >> 2;
+								self->aac_adts_header[2] |=(caps_channels & 0x4) >> 2;
 								/* channels continued over next 2 bits + 4 bits at zero */
-								self->aac_adts_header[3] =(channels & 0x3) << 6;
+								self->aac_adts_header[3] =(caps_channels & 0x3) << 6;
 								self->aac_adts_header_valid = TRUE;
 							}
 						}
@@ -775,6 +983,14 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 				break;
 		}
 	}
+#ifdef GTXCOMBO
+	else if (!strcmp(type, "audio/x-ac4"))
+	{
+		/* The GTX daemon probes Dolby PES payloads for the actual codec. */
+		self->bypass = AUDIOTYPE_AC3;
+		self->ac4_raw = g_strcmp0(gst_structure_get_string(structure, "stream-format"), "raw") == 0;
+	}
+#endif
 	else if (!strcmp(type, "audio/x-ac3"))
 	{
 		GST_INFO_OBJECT(self, "MIMETYPE %s",type);
@@ -829,8 +1045,18 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 		else
 			self->bypass = AUDIOTYPE_DTS;
 
+		/* plain DTS or the driver's DTS-HD mode: decided on the first frame */
+		self->dts_start_pending = !self->dts_cd && gst_dvbaudiosink_dts_hd_mode_usable();
+
 		GST_INFO_OBJECT(self, "MIMETYPE %s",type);
 	}
+#ifdef HAVE_TRUEHD
+	else if (!strcmp(type, "audio/x-true-hd"))
+	{
+		self->bypass = AUDIOTYPE_TRUEHD;
+		GST_INFO_OBJECT(self, "MIMETYPE %s", type);
+	}
+#endif
 	else if (!strcmp(type, "audio/x-wma"))
 	{
 		const GValue *codec_data = gst_structure_get_value(structure, "codec_data");
@@ -846,7 +1072,7 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 		if (codec_data)
 		{
 			guint8 *data;
-			guint8 *codec_data_pointer;
+			const guint8 *codec_data_pointer;
 			gint codec_data_size;
 			gint codecid = 0x160 + wmaversion - 1;
 			GstMapInfo map, codecdatamap;
@@ -972,6 +1198,30 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 	if (!self->playing)
 		GST_INFO_OBJECT(self, "set bypass 0x%02x", self->bypass);
 
+	if (self->dts_start_pending)
+	{
+		/* gst_dvbaudiosink_dts_start() sets the bypass mode and starts the
+		 * decoder once the first frame shows which mode it has to be */
+		if (self->playing && self->fd >= 0)
+		{
+			ioctl(self->fd, AUDIO_STOP, 0);
+			ioctl(self->fd, AUDIO_CLEAR_BUFFER);
+		}
+		self->playing = FALSE;
+		return TRUE;
+	}
+
+	/* A new caps event that does not change the codec must not re-issue
+	 * AUDIO_SET_BYPASS_MODE while the decoder is already playing: on the
+	 * Vu+ Ultimo 4K / Duo 4K SE that reconfigures the HDMI output and drops
+	 * the (e)ARC lock, which silences a DD+ -> DD+ switch (native Atmos <->
+	 * transcoded TrueHD, both AUDIOTYPE_AC3_PLUS, carry different caps so the
+	 * sink is handed new caps even though the bypass mode is unchanged). The
+	 * AUDIO_STOP below is already gated on the codec changing; the reconfigure
+	 * has to be gated the same way, otherwise it runs on its own and re-locks
+	 * the output. Keeping the decoder running mirrors the exteplayer3 fix. */
+	if (!(self->playing && self->bypass == previous_bypass))
+	{
 	if (self->playing && self->bypass != previous_bypass)
 	{
 		if (self->fd >= 0)
@@ -1010,6 +1260,7 @@ static gboolean gst_dvbaudiosink_set_caps(GstBaseSink *basesink, GstCaps *caps)
 		if(!self->playing && self->fd >= 0)
 			ioctl(self->fd, AUDIO_PLAY);
 		self->playing = TRUE;
+	}
 
 	/* Changing the codec can reset the driver's channel selection. */
 	GST_OBJECT_LOCK(self);
@@ -1023,7 +1274,7 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 {
 	GstDVBAudioSink *self = GST_DVBAUDIOSINK(sink);
 	GST_DEBUG_OBJECT(self, "EVENT %s", gst_event_type_get_name(GST_EVENT_TYPE(event)));
-	gboolean ret = TRUE, wait = FALSE;
+	gboolean ret = TRUE;
 
 	switch (GST_EVENT_TYPE(event))
 	{
@@ -1050,6 +1301,10 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 		self->flushing = FALSE;
 		self->timestamp = GST_CLOCK_TIME_NONE;
 		self->fixed_buffertimestamp = GST_CLOCK_TIME_NONE;
+		/* the decoder time of before the flush is gone */
+		self->pts_written = FALSE;
+		self->lastpts = 0;
+		self->written_end = -1;
 		if (self->cache)
 		{
 			gst_buffer_unref(self->cache);
@@ -1084,6 +1339,7 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 		gint64 previous_pts = 0;
 		gint64 current_pts = 0;
 		gboolean first_loop_done = FALSE;
+		gboolean in_pause = FALSE;
 #ifdef DREAMNEXTGEN
 		int idle_loops = 0;
 #endif
@@ -1093,30 +1349,57 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 			retval = poll(pfd, 2, 250);
 			if (retval < 0)
 			{
+				if (errno == EINTR)
+					continue;
 				GST_INFO_OBJECT(self,"poll in EVENT_EOS");
 				ret = FALSE;
 				break;
 			}
 			else if ((pfd[0].revents & POLLIN) == POLLIN)
 			{
+				/* only a flush (seek, way to READY) ends the wait: it sets its
+				 * flag before it wakes the poll. The unlock of a pause (GstBaseSink
+				 * calls it on PLAYING to PAUSED, before this sink knows of the
+				 * pause) does not, the media has not ended then: wait on */
+				if (!sink->flushing && !self->flushing)
+				{
+					gchar command;
+					while (read(self->unlockfd[0], &command, 1) > 0)
+						;
+					GST_INFO_OBJECT(self, "woken while waiting for the end of the media, not flushing: waiting on");
+					continue;
+				}
 				GST_INFO_OBJECT(self, "wait EOS aborted!! media is not ended");
-				wait = TRUE;
 				ret = FALSE;
 				break;
-			}
-			else if ((pfd[1].revents & POLLIN) == POLLIN && first_loop_done)
-			{
-					GST_INFO_OBJECT(self, "got buffer empty from driver!");
-					break;
 			}
 			else if (sink->flushing)
 			{
 				GST_INFO_OBJECT(self, "wait EOS flushing!!");
-				wait = TRUE;
 				ret = FALSE;
 				break;
 			}
-			else
+			if (self->paused)
+			{
+				/* the decoder time stands still while paused: not the end. An
+				 * empty driver buffer would keep the poll readable, so it is
+				 * not watched until the play goes on */
+				previous_pts = 0;
+				pfd[1].events &= ~POLLIN;
+				in_pause = TRUE;
+				continue;
+			}
+			if (in_pause)
+			{
+				in_pause = FALSE;
+				pfd[1].events |= POLLIN;
+				continue;
+			}
+			if ((pfd[1].revents & POLLIN) == POLLIN && first_loop_done)
+			{
+				GST_INFO_OBJECT(self, "got buffer empty from driver!");
+				break;
+			}
 			{
 				
 				/* max 500 ms needed for 4K stb's for the first loop detection.
@@ -1134,6 +1417,16 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 				}
 #endif
 
+				/* some decoders keep their time running after the last frame
+				 * (E-AC3 on the Vu+ 4K boxes): it never stands still and the
+				 * driver reports no empty buffer. A decoder time a second past
+				 * the end of the latest written buffer is the end as well */
+				if (self->written_end >= 0 && current_pts > self->written_end + (gint64)GST_SECOND)
+				{
+					GST_INFO_OBJECT(self, "decoder time %" G_GINT64_FORMAT " past the written end %" G_GINT64_FORMAT ", push eos to basesink",
+						current_pts, self->written_end);
+					break;
+				}
 				if(current_pts > 0 || x >= 1)
 				{
 					if(previous_pts == current_pts && current_pts > 0)
@@ -1155,6 +1448,13 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 						previous_pts = current_pts;
 						if(x < 1)
 							x++;
+						else if (previous_pts == -1)
+						{
+							/* no PTS was ever written (or the sink is not playing):
+							 * there is no decoder time to wait for */
+							GST_INFO_OBJECT(self, "no decoder time, end");
+							break;
+						}
 					}
 				}
 				else if (x < 1)
@@ -1175,12 +1475,11 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 		gst_event_parse_segment(event, &segment);
 		GstFormat format;
 		gdouble rate;
-		guint64 start, end, pos;
+		guint64 start, pos;
 		gint64 start_dvb;
 		format = segment->format;
 		rate = segment->rate;
 		start = segment->start;
-		end = segment->stop;
 		pos = segment->position;
 		start_dvb = start / 11111LL;
 		GST_INFO_OBJECT(self, "GST_EVENT_SEGMENT rate=%f format=%d start=%"G_GUINT64_FORMAT " position=%"G_GUINT64_FORMAT, rate, format, start, pos);
@@ -1227,7 +1526,7 @@ static gboolean gst_dvbaudiosink_event(GstBaseSink *sink, GstEvent *event)
 	}
 	if (ret)
 		ret = GST_BASE_SINK_CLASS(parent_class)->event(sink, event);
-	else if (!wait)
+	else
 		gst_event_unref(event);
 
 	return ret;
@@ -1253,7 +1552,7 @@ static int audio_write(GstDVBAudioSink *self, GstBuffer *buffer, size_t start, s
 	{
 		if (self->flushing)
 		{
-			GST_INFO_OBJECT(self, "flushing, skip %d bytes", len - written);
+			GST_INFO_OBJECT(self, "flushing, skip %" G_GSIZE_FORMAT " bytes", len - written);
 			break;
 		}
 		else if (self->paused || self->unlocking)
@@ -1261,12 +1560,12 @@ static int audio_write(GstDVBAudioSink *self, GstBuffer *buffer, size_t start, s
 			GST_OBJECT_LOCK(self);
 			queue_push(&self->queue, buffer, written, end);
 			GST_OBJECT_UNLOCK(self);
-			GST_INFO_OBJECT(self, "pushed %d bytes to queue", len - written);
+			GST_INFO_OBJECT(self, "pushed %" G_GSIZE_FORMAT " bytes to queue", len - written);
 			break;
 		}
 		else
 		{
-			GST_TRACE_OBJECT(self, "going into poll, have %d bytes to write", len - written);
+			GST_TRACE_OBJECT(self, "going into poll, have %" G_GSIZE_FORMAT " bytes to write", len - written);
 		}
 #if defined(__sh__) && !defined(CHECK_DRAIN)
 		pfd[1].revents = POLLOUT;
@@ -1526,11 +1825,28 @@ GstFlowReturn gst_dvbaudiosink_push_buffer(GstDVBAudioSink *self, GstBuffer *buf
 		}
 	}
 
+#ifdef GTXCOMBO
+	/* ISO BMFF carries raw AC-4 access units. Restore their sync framing
+	 * before the Dream audio device packetizes them into a TS. */
+	if (self->ac4_raw)
+	{
+		if (size == 0 || size > G_MAXUINT16 - (pes_header_len - 6) - 4)
+			goto error;
+		GST_WRITE_UINT16_BE(pes_header + pes_header_len, 0xac40);
+		GST_WRITE_UINT16_BE(pes_header + pes_header_len + 2, size);
+		pes_header_len += 4;
+	}
+#endif
 	pes_set_payload_size(size + pes_header_len - 6, pes_header);
 	if (audio_write(self, self->pesheader_buffer, 0, pes_header_len) < 0) goto error;
 	if (audio_write(self, buffer, data - original_data, data - original_data + size) < 0) goto error;
 	if (timestamp != GST_CLOCK_TIME_NONE)
 	{
+		gint64 end = (gint64)timestamp - self->timestamp_offset;
+		if (duration != GST_CLOCK_TIME_NONE)
+			end += (gint64)duration;
+		if (end > self->written_end)
+			self->written_end = end;
 		self->pts_written = TRUE;
 	}
 	gst_buffer_unmap(self->pesheader_buffer, &pesheadermap);
@@ -1584,6 +1900,47 @@ static GstBuffer *gst_dvbaudiosink_dts_buffer(GstBuffer *buffer)
 }
 #endif
 
+/* Returns a padded copy of a lone DTS core frame whose size is not a multiple
+ * of 4 bytes (see dvb_dts_aligned_size), or NULL to use the buffer as is.
+ * Done on every box: drivers of several chipsets cannot handle such frames
+ * (silence on Vu+ and GigaBlue 4K, noise on the SF8008), and a padded frame
+ * is valid DTS that decodes to the same audio. */
+static GstBuffer *gst_dvbaudiosink_dts_align_buffer(GstBuffer *buffer)
+{
+#ifdef DREAMBOX
+	/* Dreambox: DTS is handled by gst_dvbaudiosink_dts_buffer() */
+	return NULL;
+#else
+	GstMapInfo input, output;
+	GstBuffer *aligned;
+	gsize padded;
+	if (!gst_buffer_map(buffer, &input, GST_MAP_READ))
+		return NULL;
+	padded = dvb_dts_aligned_size(input.data, input.size);
+	if (!padded)
+	{
+		gst_buffer_unmap(buffer, &input);
+		return NULL;
+	}
+	aligned = gst_buffer_new_allocate(NULL, padded, NULL);
+	if (!aligned || !gst_buffer_map(aligned, &output, GST_MAP_WRITE))
+	{
+		if (aligned) gst_buffer_unref(aligned);
+		gst_buffer_unmap(buffer, &input);
+		return NULL;
+	}
+	dvb_dts_align(output.data, padded, input.data, input.size);
+	gst_buffer_unmap(aligned, &output);
+	gst_buffer_unmap(buffer, &input);
+	if (!gst_buffer_copy_into(aligned, buffer, GST_BUFFER_COPY_METADATA, 0, -1))
+	{
+		gst_buffer_unref(aligned);
+		return NULL;
+	}
+	return aligned;
+#endif
+}
+
 static GstFlowReturn gst_dvbaudiosink_render(GstBaseSink *sink, GstBuffer *buffer)
 {
 	GstDVBAudioSink *self = GST_DVBAUDIOSINK(sink);
@@ -1593,7 +1950,6 @@ static GstFlowReturn gst_dvbaudiosink_render(GstBaseSink *sink, GstBuffer *buffe
 	gsize buffersize;
 	buffersize = gst_buffer_get_size(buffer);
 	GstClockTime timestamp = GST_BUFFER_PTS(buffer);
-	gint i = 0;
 	if (self->ok_to_write == 0)
 	{
 		// wait 1 seconds after flush and new segment 
@@ -1667,6 +2023,22 @@ static GstFlowReturn gst_dvbaudiosink_render(GstBaseSink *sink, GstBuffer *buffe
 		buffersize = gst_buffer_get_size(buffer);
 	}
 #endif
+
+	if (self->dts_start_pending && !gst_dvbaudiosink_dts_start(self, buffer))
+	{
+		gst_buffer_unref(disposebuffer);
+		return GST_FLOW_ERROR;
+	}
+	if ((self->bypass == AUDIOTYPE_DTS || self->bypass == AUDIOTYPE_DTS_HD) && !self->skip && !self->dts_cd)
+	{
+		GstBuffer *aligned = gst_dvbaudiosink_dts_align_buffer(buffer);
+		if (aligned)
+		{
+			gst_buffer_unref(disposebuffer);
+			buffer = disposebuffer = aligned;
+			buffersize = gst_buffer_get_size(buffer);
+		}
+	}
 
 	if (buffer)
 	{
@@ -1752,6 +2124,7 @@ static gboolean gst_dvbaudiosink_start(GstBaseSink * basesink)
 
 	self->pts_written = FALSE;
 	self->lastpts = 0;
+	self->written_end = -1;
 
 	return TRUE;
 error:
@@ -1820,11 +2193,13 @@ static gboolean gst_dvbaudiosink_stop(GstBaseSink * basesink)
 	self->playing = self->flushing = self->unlocking = self->paused = self->first_paused = FALSE;
 	self->pts_written = self->using_dts_downmix = self->synchronized = self->dts_cd = FALSE;
 	self->lastpts = 0;
+	self->written_end = -1;
 	self->timestamp_offset = 0;
 	self->queue = NULL;
 	self->unlockfd[0] = self->unlockfd[1] = -1;
 	self->rate = 1.0;
 	self->timestamp = GST_CLOCK_TIME_NONE;
+	g_free(self->audio_stream_type);
 	self->audio_stream_type = NULL;
 #ifdef AUDIO_SET_ENCODING
 	self->use_set_encoding = TRUE;
@@ -1976,7 +2351,7 @@ GST_PLUGIN_DEFINE(
 	dvbaudiosink,
 	"DVB Audio Output",
 	plugin_init,
-	VERSION,
+	PLUGIN_VERSION,
 	"LGPL",
 	"GStreamer",
 	"http://gstreamer.net/"
