@@ -110,7 +110,6 @@ static GstFlowReturn gst_flv2mpeg4_chain(GstPad *pad, GstObject *parent, GstBuff
 	GstFlowReturn ret = GST_FLOW_OK;
 	GstMapInfo map;
 	GstBuffer *out;
-	guint8 *padded;
 	gint width = 0, height = 0;
 
 	if (!gst_buffer_map(buffer, &map, GST_MAP_READ))
@@ -118,10 +117,9 @@ static GstFlowReturn gst_flv2mpeg4_chain(GstPad *pad, GstObject *parent, GstBuff
 		gst_buffer_unref(buffer);
 		return GST_FLOW_OK;
 	}
-	/* the bit reader reads 4 bytes ahead */
-	padded = g_malloc0(map.size + 8);
-	memcpy(padded, map.data, map.size);
-	if (flv2mpeg4_picture_size(self->itu, padded, map.size, &width, &height) < 0 || width <= 0 || height <= 0)
+	/* the bit reader sees zero bits behind the end of the buffer and drops a
+	 * picture that needs them, no padded copy */
+	if (flv2mpeg4_picture_size(self->itu, map.data, map.size, &width, &height) < 0 || width <= 0 || height <= 0)
 	{
 		/* H.263 options like UMV or PB frames are not supported */
 		GST_WARNING_OBJECT(self, "dropping an unsupported picture of %" G_GSIZE_FORMAT " bytes", map.size);
@@ -133,7 +131,7 @@ static GstFlowReturn gst_flv2mpeg4_chain(GstPad *pad, GstObject *parent, GstBuff
 		goto done;
 	}
 	g_byte_array_set_size(self->out, 0);
-	if (flv2mpeg4_process_flv_packet(self->ctx, 0, padded, map.size, 0) < 0 || !self->out->len)
+	if (flv2mpeg4_process_flv_packet(self->ctx, 0, map.data, map.size, 0) < 0 || !self->out->len)
 	{
 		GST_WARNING_OBJECT(self, "dropping a picture the converter refused");
 		goto done;
@@ -142,12 +140,10 @@ static GstFlowReturn gst_flv2mpeg4_chain(GstPad *pad, GstObject *parent, GstBuff
 	gst_buffer_copy_into(out, buffer, GST_BUFFER_COPY_FLAGS | GST_BUFFER_COPY_TIMESTAMPS | GST_BUFFER_COPY_META, 0, -1);
 	gst_buffer_unmap(buffer, &map);
 	gst_buffer_unref(buffer);
-	g_free(padded);
 	return gst_pad_push(self->srcpad, out);
 done:
 	gst_buffer_unmap(buffer, &map);
 	gst_buffer_unref(buffer);
-	g_free(padded);
 	return ret;
 }
 
@@ -231,4 +227,4 @@ static gboolean plugin_init(GstPlugin *plugin)
 }
 
 GST_PLUGIN_DEFINE(GST_VERSION_MAJOR, GST_VERSION_MINOR, flv2mpeg4, "H.263 to MPEG-4 converter",
-	plugin_init, VERSION, "LGPL", "GStreamer", "http://gstreamer.net/")
+	plugin_init, PLUGIN_VERSION, "LGPL", "GStreamer", "http://gstreamer.net/")

@@ -1,0 +1,224 @@
+name: Static analysis
+
+# Two static analysers over the C sources of the plugins (the sinks,
+# common.c, the DTS downmix, the MPEG-4 unpacker and the H.263 converter):
+#   - cppcheck    with the GLib / GTK library file of cppcheck (gtk.cfg)
+#   - clang-tidy  bugprone, cert, clang-analyzer, performance, with the real
+#                 GStreamer headers and the defines of a Vu+ 4K build
+# The bundled VIXY converter code (flv2mpeg4/src) is analysed by cppcheck
+# only (third-party style, clang-tidy would flag every line).
+#
+# Advisory: findings never fail the run, only a broken analyser does.
+# Results: the job summary (counts per check, then the findings) and an
+# artifact per tool. Once the findings of a severity are fixed, set
+# CPPCHECK_FAIL_ON below (e.g. "error" or "error,warning") to make cppcheck
+# a gate for them.
+
+on:
+  push:
+    paths:
+      - '*.c'
+      - '*.h'
+      - 'flv2mpeg4/**'
+      - '.github/workflows/static-analysis.yml'
+  pull_request:
+    paths:
+      - '*.c'
+      - '*.h'
+      - 'flv2mpeg4/**'
+      - '.github/workflows/static-analysis.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: static-analysis-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # severities that fail the cppcheck job, comma separated; empty = advisory
+  CPPCHECK_FAIL_ON: ''
+  # clang-tidy checks. Disabled, with the reason:
+  #  bugprone-easily-swappable-parameters  any two adjacent int parameters
+  #  bugprone-narrowing-conversions        gint64 -> int of PTS / sizes (by design)
+  #  bugprone-reserved-identifier, cert-dcl37-c, cert-dcl51-cpp
+  #                                        GLib / GStreamer style names (_GstDVBVideoSink ...)
+  #  bugprone-assignment-in-if-condition   if ((x = f()) ...) idiom
+  #  cert-err33-c                          every unchecked write / ioctl / fprintf
+  #  clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+  #                                        every memcpy / memset (Annex K)
+  CLANG_TIDY_CHECKS: >-
+    -*,bugprone-*,cert-*,clang-analyzer-*,performance-*,
+    -bugprone-easily-swappable-parameters,-bugprone-narrowing-conversions,
+    -bugprone-reserved-identifier,-cert-dcl37-c,-cert-dcl51-cpp,
+    -bugprone-assignment-in-if-condition,-cert-err33-c,
+    -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+  # the defines of a Vu+ 4K build (configure --with-machine=vuuno4kse and its codecs)
+  DEFINES: >-
+    -DHAVE_CONFIG_H -DVUPLUS=1 -DHAVE_H264=1 -DHAVE_H265=1 -DHAVE_H263=1 -DHAVE_MPEG4=1
+    -DHAVE_MPEG4V2=1 -DHAVE_MP3=1 -DHAVE_DTS=1 -DHAVE_DTSDOWNMIX=1 -DHAVE_PCM=1 -DHAVE_EAC3=1
+    -DHAVE_AMR=1 -DHAVE_WMV=1 -DHAVE_VB6=1 -DHAVE_VB8=1 -DHAVE_VB9=1 -DHAVE_SPARK=1
+
+jobs:
+  cppcheck:
+    name: cppcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Install cppcheck
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q cppcheck
+        cppcheck --version
+
+    - name: cppcheck
+      run: |
+        out="$RUNNER_TEMP/cppcheck"
+        mkdir -p "$out"
+        # config.h of configure is not there: the defines come from the command line
+        echo '#define machine "vuuno4kse"' > "$RUNNER_TEMP/config.h"
+        echo '#define PLUGIN_VERSION "1.1.0"' >> "$RUNNER_TEMP/config.h"
+        # macros of glibconfig.h (per platform) and GStreamer that gtk.cfg does
+        # not know: cppcheck skips a whole file at an unknown macro
+        cat >> "$RUNNER_TEMP/config.h" <<'EOF_H'
+        #define G_GSIZE_FORMAT "lu"
+        #define G_GSSIZE_FORMAT "li"
+        #define G_GINT64_FORMAT "li"
+        #define G_GUINT64_FORMAT "lu"
+        #define G_GINT64_MODIFIER "l"
+        #define G_GSIZE_MODIFIER "l"
+        #define G_GINT32_FORMAT "i"
+        #define G_GUINT32_FORMAT "u"
+        #define G_GINT16_FORMAT "hi"
+        #define G_GUINT16_FORMAT "hu"
+        #define GST_AUDIO_NE(s) #s "LE"
+        #define GST_TIME_FORMAT "u:%02u:%02u.%09u"
+        #define GST_TIME_ARGS(t) 0u, 0u, 0u, 0u
+        #define GST_PTR_FORMAT "p"
+        EOF_H
+        cppcheck --enable=warning,performance,portability,style --inconclusive \
+          --std=c11 --language=c --platform=unix64 --library=gtk \
+          --inline-suppr $DEFINES -I"$RUNNER_TEMP" -I. \
+          --suppress=missingIncludeSystem --suppress=missingInclude \
+          --suppress=nullPointerOutOfMemory \
+          -j"$(nproc)" \
+          --template='{file}:{line}:{column}: {severity}: {id}: {message}' \
+          *.c flv2mpeg4/src/*.c \
+          2> "$out/cppcheck.txt" > "$out/cppcheck.log"
+        sort -u -o "$out/cppcheck.txt" "$out/cppcheck.txt"
+        # a file cppcheck could not parse was not analysed at all
+        if grep -E ': (unknownMacro|syntaxError|preprocessorErrorDirective): ' "$out/cppcheck.txt"; then
+          echo "::error::cppcheck skipped files (unknown macro or syntax error), see above"
+          skipped=1
+        fi
+        {
+          echo "### cppcheck: $(wc -l < "$out/cppcheck.txt") findings"
+          echo '| count | severity: check |'
+          echo '|---|---|'
+          awk -F': ' '{print $2": "$3}' "$out/cppcheck.txt" | sort | uniq -c | sort -nr \
+            | awk '{c=$1; $1=""; print "| " c " |" $0 " |"}'
+          echo
+          echo '<details><summary>findings (error and warning)</summary>'
+          echo
+          echo '```'
+          grep -E ': (error|warning): ' "$out/cppcheck.txt" || true
+          echo '```'
+          echo '</details>'
+        } >> "$GITHUB_STEP_SUMMARY"
+        # annotations for error / warning
+        grep -E ': (error|warning): ' "$out/cppcheck.txt" \
+          | sed -E 's/^([^:]+):([0-9]+):([0-9]+): (error|warning): ([^:]+): (.*)$/::warning file=\1,line=\2,col=\3,title=cppcheck \5::\6/' || true
+        if [ -n "$CPPCHECK_FAIL_ON" ]; then
+          sev=$(echo "$CPPCHECK_FAIL_ON" | tr ',' '|')
+          if grep -qE ": ($sev): " "$out/cppcheck.txt"; then
+            echo "::error::cppcheck findings of severity $CPPCHECK_FAIL_ON"
+            exit 1
+          fi
+        fi
+        [ -z "${skipped:-}" ] || exit 1
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ !cancelled() }}
+      with:
+        name: static-analysis-cppcheck
+        path: ${{ runner.temp }}/cppcheck
+        if-no-files-found: ignore
+
+  clang-tidy:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Install packages
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q clang clang-tidy pkg-config autoconf automake libtool \
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libdca-dev linux-libc-dev
+        clang-tidy --version
+
+    # configure for config.h, then a
+    # compilation database with the flags of the build
+    - name: Compilation database
+      run: |
+        autoreconf --force --install
+        ./configure --with-machine=vuuno4kse --with-dtsdownmix --with-dts --with-pcm --with-eac3 \
+          --with-amr --with-wmv --with-vb6 --with-vb8 --with-vb9 --with-spark --with-h265 \
+          CPPFLAGS="-include $PWD/.github/ci/dvb_compat.h" > /dev/null
+        FLAGS="-std=gnu11 -Wall -DHAVE_CONFIG_H -I. -include $PWD/.github/ci/dvb_compat.h"
+        FLAGS="$FLAGS $(pkg-config --cflags gstreamer-1.0 gstreamer-base-1.0 gstreamer-plugins-base-1.0)"
+        FLAGS="$FLAGS" python3 - <<'EOF'
+        import glob, json, os, shlex
+        flags = shlex.split(os.environ["FLAGS"])
+        root = os.getcwd()
+        files = sorted(glob.glob("*.c"))
+        db = [{"directory": root, "file": f, "arguments": ["clang", *flags, "-c", f]} for f in files]
+        json.dump(db, open("compile_commands.json", "w"), indent=1)
+        print(len(db), "files")
+        EOF
+
+    - name: clang-tidy
+      run: |
+        out="$RUNNER_TEMP/clang-tidy"
+        mkdir -p "$out"
+        checks=$(echo "$CLANG_TIDY_CHECKS" | tr -d ' \n')
+        run-clang-tidy -quiet -p . -checks="$checks" \
+          -header-filter="^$PWD/[^/]*\.h$" \
+          -j "$(nproc)" "$PWD/[^/]*\.c$" > "$out/clang-tidy.log" 2>&1 || true
+        # a file that does not compile is an analyser failure, not a finding
+        if grep -E 'error: .*\[clang-diagnostic-error\]' "$out/clang-tidy.log" > "$out/compile-errors.txt"; then
+          echo "::error title=clang-tidy::sources do not compile for clang-tidy"
+          head -30 "$out/compile-errors.txt"
+          exit 1
+        fi
+        grep -E '^[^ ]+:[0-9]+:[0-9]+: (warning|error): .*\[[A-Za-z0-9.,-]+\]$' "$out/clang-tidy.log" \
+          | sed "s|^$PWD/||" | sort -u > "$out/clang-tidy.txt" || true
+        {
+          echo "### clang-tidy: $(wc -l < "$out/clang-tidy.txt") findings"
+          echo '| count | check |'
+          echo '|---|---|'
+          sed -E 's/.*\[([^]]+)\]$/\1/' "$out/clang-tidy.txt" | sort | uniq -c | sort -nr \
+            | awk '{print "| " $1 " | " $2 " |"}'
+          echo
+          echo '<details><summary>findings</summary>'
+          echo
+          echo '```'
+          cat "$out/clang-tidy.txt"
+          echo '```'
+          echo '</details>'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ !cancelled() }}
+      with:
+        name: static-analysis-clang-tidy
+        path: ${{ runner.temp }}/clang-tidy
+        if-no-files-found: ignore
