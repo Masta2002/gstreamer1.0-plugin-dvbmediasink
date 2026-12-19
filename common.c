@@ -5,18 +5,12 @@
 
 
 #include "common.h"
-#include "gstdvbsink-marshal.h"
 
 void queue_push(queue_entry_t **queue_base, GstBuffer *buffer, size_t start, size_t end)
 {
 	queue_entry_t *entry = g_malloc(sizeof(queue_entry_t));
 	queue_entry_t *last = *queue_base;
-#if GST_VERSION_MAJOR < 1
-	gst_buffer_ref(buffer);
-	entry->buffer = buffer;
-#else
 	entry->buffer = gst_buffer_copy(buffer);
-#endif
 	entry->start = start;
 	entry->end = end;
 	if (!last)
@@ -177,5 +171,31 @@ gboolean is_video_ready()
 	}
 	ret = !strncmp(buffer, "READY", 5);
 	return ret;
+}
+
+void dvbsink_marshal_INT64__VOID(GClosure *closure, GValue *return_value, guint n_param_values,
+	const GValue *param_values, gpointer invocation_hint, gpointer marshal_data)
+{
+	typedef gint64 (*marshal_func)(gpointer data1, gpointer data2);
+	GCClosure *cc = (GCClosure *)closure;
+	gpointer data1, data2;
+	marshal_func callback;
+
+	(void)invocation_hint;
+	g_return_if_fail(return_value != NULL);
+	g_return_if_fail(n_param_values == 1);
+
+	if (G_CCLOSURE_SWAP_DATA(closure))
+	{
+		data1 = closure->data;
+		data2 = g_value_peek_pointer(param_values + 0);
+	}
+	else
+	{
+		data1 = g_value_peek_pointer(param_values + 0);
+		data2 = closure->data;
+	}
+	callback = (marshal_func)(marshal_data ? marshal_data : cc->callback);
+	g_value_set_int64(return_value, callback(data1, data2));
 }
 

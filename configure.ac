@@ -1,4 +1,19 @@
-AC_INIT(gst-plugin-dvbmediasink, 1.0.0, @pli4)
+AC_INIT(gst-plugin-dvbmediasink, 1.1.1, @pli4)
+
+dnl the version gst-inspect shows: the version above plus the git revision of the source
+AC_ARG_WITH(version-string,
+	AS_HELP_STRING([--with-version-string],[plugin version shown by gst-inspect (default: the version above +git<revision>)]),
+	[plugin_version=$withval],[plugin_version=""])
+if test -z "$plugin_version"; then
+	git_rev=`git -C "$srcdir" rev-parse --short=7 HEAD 2>/dev/null`
+	if test -n "$git_rev"; then
+		plugin_version="$PACKAGE_VERSION+git$git_rev"
+	else
+		plugin_version="$PACKAGE_VERSION"
+	fi
+fi
+AC_MSG_NOTICE([plugin version $plugin_version])
+AC_DEFINE_UNQUOTED(PLUGIN_VERSION, "$plugin_version", [plugin version shown by gst-inspect])
 
 dnl versions of gstreamer and plugins-base
 AC_ARG_WITH(gstversion,
@@ -8,32 +23,19 @@ AC_ARG_WITH(gstversion,
 GST_REQUIRED=1.0
 GSTPB_REQUIRED=1.0
 
-dnl fill in your package name and version here
-dnl the fourth (nano) number should be 0 for a release, 1 for CVS,
-dnl and 2... for a prerelease
-
-dnl when going to/from release please set the nano correctly !
-dnl releases only do Wall, cvs and prerelease does Werror too
-AS_VERSION(gst-plugin, GST_PLUGIN_VERSION, $GST_MAJORMINOR, 0, 1, GST_PLUGIN_CVS="no", GST_PLUGIN_CVS="yes")
-
 dnl AM_MAINTAINER_MODE provides the option to enable maintainer mode
 AM_MAINTAINER_MODE
 
-AM_INIT_AUTOMAKE([foreign])
+AM_INIT_AUTOMAKE([foreign subdir-objects])
 
-AC_CONFIG_MACRO_DIR([m4])
-
-dnl make aclocal work in maintainer mode
-AC_SUBST(ACLOCAL_AMFLAGS, "-I m4")
-
-AM_CONFIG_HEADER(config.h)
+AC_CONFIG_HEADERS([config.h])
 
 dnl check for tools
 AC_PROG_CC
-AC_PROG_LIBTOOL
+LT_INIT
 
 dnl check for libm
-AC_CHECK_LIBM
+LT_LIB_M
 AC_SUBST(LIBM)
 
 dnl Check for pkgconfig first
@@ -96,20 +98,6 @@ dnl make _CFLAGS and _LIBS available
 AC_SUBST(GSTPB_BASE_CFLAGS)
 AC_SUBST(GSTPB_BASE_LIBS)
 
-dnl If we need them, we can also use the gstreamer-controller libraries
-PKG_CHECK_MODULES(GSTCTRL,
-                  gstreamer-controller-$GST_MAJORMINOR >= $GSTPB_REQUIRED,
-                  HAVE_GSTCTRL=yes, HAVE_GSTCTRL=no)
-
-dnl Give a warning if we don't have gstreamer-controller
-dnl you can turn this into an error if you need them
-if test "x$HAVE_GSTCTRL" = "xno"; then
-  AC_MSG_NOTICE(no GStreamer Controller libraries found (gstreamer-controller-$GST_MAJORMINOR))
-fi
-
-dnl make _CFLAGS and _LIBS available
-AC_SUBST(GSTCTRL_CFLAGS)
-AC_SUBST(GSTCTRL_LIBS)
 
 dnl set the plugindir where plugins should be installed
 if test "x${prefix}" = "x$HOME"; then
@@ -143,6 +131,15 @@ AC_ARG_WITH(h264,
 	[have_h264=$withval],[have_h264=yes])
 if test "$have_h264" = "yes"; then
 	AC_DEFINE([HAVE_H264],[1],[Define to 1 for h264 support])
+fi
+
+AC_ARG_WITH(h264-level41,
+	AS_HELP_STRING([--with-h264-level41],[limit the H.264 SPS level to 4.1, yes, no or auto (MIPS only)]),
+	[h264_level41=$withval],[h264_level41=auto])
+if test "$h264_level41" = "yes"; then
+	AC_DEFINE([H264_LEVEL41],[1],[Define to 1 to limit the H.264 SPS level to 4.1])
+elif test "$h264_level41" = "no"; then
+	AC_DEFINE([NO_H264_LEVEL41],[1],[Define to 1 to never limit the H.264 SPS level])
 fi
 
 AC_ARG_WITH(h263,
@@ -321,10 +318,10 @@ AC_ARG_WITH(machine,
 	[machine=$withval],[machine=generic])
 AC_SUBST(machine)
 AC_DEFINE_UNQUOTED(machine,"$machine",[machine])
-if test `echo "$machine" | cut -b 1-2` == "dm" -o `echo "$machine" | cut -b 1-5` == "dream"; then
+if test `echo "$machine" | cut -b 1-2` = "dm" -o `echo "$machine" | cut -b 1-5` = "dream"; then
 	AC_DEFINE([DREAMBOX],[1],[build for DREAMBOX ])
 fi
-if test "$machine" == "dreamone" -o "$machine" == "dreamtwo"; then
+if test "$machine" = "dreamone" -o "$machine" = "dreamtwo"; then
 	AC_DEFINE([DREAMNEXTGEN],[1],[build for the Dream decoder interface of dreamone and dreamtwo])
 fi
 AC_ARG_WITH(socfamily,
@@ -337,25 +334,25 @@ if test "$socfamily" = "amlogic-sm1" || test "$socfamily" = "amlogic-sc2" || tes
 	AC_DEFINE([DREAMBOX],[1])
 	AC_DEFINE([DREAMNEXTGEN],[1])
 fi
-if test `echo "$machine" | cut -b 1-2` == "vu"; then
+if test `echo "$machine" | cut -b 1-2` = "vu"; then
 	AC_DEFINE([VUPLUS],[1],[build for VUPLUS ])
 fi
-if test `echo "$machine" | cut -b 1-4` == "gb73"; then
+if test `echo "$machine" | cut -b 1-4` = "gb73"; then
 	AC_DEFINE([GIGABLUEMIPS],[1],[build for GIGABLUEMIPS ])
 fi
-if test "$machine" == "xc7362" -o "$machine" == "xc7346"; then
+if test "$machine" = "xc7362" -o "$machine" = "xc7346"; then
 	AC_DEFINE([TYPE2],[1],[build bybass TYPE2])
 fi
 
-if test "$machine" == "hd51" -o "$machine" == "vs1500" -o "$machine" == "h7" -o "$machine" == "h17" -o "$machine" == "8100s"; then
+if test "$machine" = "hd51" -o "$machine" = "vs1500" -o "$machine" = "8100s"; then
 	AC_DEFINE([MAX_DTS_FRAMESIZE_2012],[1],[max dts framesize supported by driver])
 fi
 
-if test "$machine" == "u5" -o "$machine" == "u41" -o "$machine" == "u42" -o "$machine" == "u43" -o "$machine" == "u45" -o "$machine" == "u5pvr" -o "$machine" == "u51" -o "$machine" == "u52" -o "$machine" == "u53" -o "$machine" == "u532" -o "$machine" == "u533" -o "$machine" == "u54" -o "$machine" == "u55" -o "$machine" == "u56" -o "$machine" == "u57" -o "$machine" == "u571" -o "$machine" == "hzero" -o "$machine" == "h8" -o "$machine" == "h8se" -o "$machine" == "h9" -o "$machine" == "h9se" -o "$machine" == "h9combo" -o "$machine" == "h9combose" -o "$machine" == "h10" -o "$machine" == "h11" -o "$machine" == "i55plus" -o "$machine" == "i55se" -o "$machine" == "hd60" -o "$machine" == "hd61" -o "$BOXTYPE" == "hd66se" -o "$machine" == "pulse4k" -o "$machine" == "pulse4kmini" -o "$machine" == "cc1" -o "$machine" == "sf8008" -o "$machine" == "sf8008m" -o "$machine" == "sf8008opt" -o "$machine" == "sx988" -o "$machine" == "ip8" -o "$machine" == "ustym4kpro" -o "$machine" == "ustym4kottpremium" -o "$machine" == "ustym4ks2ottx" -o "$machine" == "multibox" -o "$machine" == "multiboxse" -o "$machine" == "multiboxpro" -o "$machine" == "gbmv200" -o "$machine" == "beyonwizv2" -o "$machine" == "viper4k" -o "$machine" == "dagsmv200" -o "$machine" == "og2ott4k" -o "$machine" == "og2s4k" -o "$machine" == "sfx6008" -o "$machine" == "sx88v2" -o "$machine" == "vuprimo"; then
+if test "$machine" = "u5" -o "$machine" = "u41" -o "$machine" = "u42" -o "$machine" = "u43" -o "$machine" = "u45" -o "$machine" = "u5pvr" -o "$machine" = "u51" -o "$machine" = "u52" -o "$machine" = "u53" -o "$machine" = "u532" -o "$machine" = "u533" -o "$machine" = "u54" -o "$machine" = "u55" -o "$machine" = "u56" -o "$machine" = "u57" -o "$machine" = "u571" -o "$machine" = "hzero" -o "$machine" = "h8" -o "$machine" = "h8se" -o "$machine" = "h9" -o "$machine" = "h9se" -o "$machine" = "h9combo" -o "$machine" = "h9combose" -o "$machine" = "h10" -o "$machine" = "h11" -o "$machine" = "i55plus" -o "$machine" = "i55se" -o "$machine" = "hd60" -o "$machine" = "hd61" -o "$machine" = "hd66se" -o "$machine" = "pulse4k" -o "$machine" = "pulse4kmini" -o "$machine" = "cc1" -o "$machine" = "sf8008" -o "$machine" = "sf8008m" -o "$machine" = "sf8008opt" -o "$machine" = "sx988" -o "$machine" = "ip8" -o "$machine" = "ustym4kpro" -o "$machine" = "ustym4kottpremium" -o "$machine" = "ustym4ks2ottx" -o "$machine" = "multibox" -o "$machine" = "multiboxse" -o "$machine" = "multiboxpro" -o "$machine" = "gbmv200" -o "$machine" = "beyonwizv2" -o "$machine" = "viper4k" -o "$machine" = "dagsmv200" -o "$machine" = "og2ott4k" -o "$machine" = "og2s4k" -o "$machine" = "sfx6008" -o "$machine" = "sx88v2" -o "$machine" = "vuprimo"; then
 	AC_DEFINE([HISILICON],[1],[build for HISILICON ])
 fi
 
-if test "$machine" == "osmio4k" -o "$machine" == "osmio4kplus" -o "$machine" == "osmini4k"; then
+if test "$machine" = "osmio4k" -o "$machine" = "osmio4kplus" -o "$machine" = "osmini4k"; then
 	AC_DEFINE([OSMIO4K],[1],[build for OSMIO4K ])
 fi
 
@@ -363,4 +360,5 @@ DTS_LIBS="-ldca $LIBM"
 AC_SUBST(DTS_LIBS)
 AM_CONDITIONAL(HAVE_DTSDOWNMIX, test "$have_dtsdownmix" = "yes")
 
-AC_OUTPUT(Makefile)
+AC_CONFIG_FILES([Makefile])
+AC_OUTPUT

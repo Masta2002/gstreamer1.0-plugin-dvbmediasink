@@ -1,0 +1,86 @@
+name: Build and test
+
+# Builds the plugins as the OE recipe does (autotools, the DVBMEDIASINK_CONFIG
+# of a machine) for the machine groups of configure.ac, on x86_64 and aarch64
+# (the receivers are ARM and MIPS, the images cross-compile), then:
+#   - every plugin loads (gst-inspect) and shows the version of configure
+#   - the unit tests of .github/ci (avcC / hvcC parsing, NAL length
+#     conversion, H.264 level limit, AAC AudioSpecificConfig; all-options:
+#     the FLV1 to MPEG-4 converter against libavcodec under ASan/UBSan)
+# Compiler warnings are listed in the job summary, they do not fail the run.
+# The vendor ioctls of the receivers' kernel headers come from
+# .github/ci/dvb_compat.h. Script: .github/ci/build.sh, also runs locally.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        name: [vuplus, hisilicon, hd51, dreambox, dreamnextgen, gtxcombo, all-options, minimal]
+        # the configure options of each name (include extends the matching combinations)
+        include:
+          # Vu+ 4K (meta-vuplus vuuno4kse.conf)
+          - name: vuplus
+            config: --with-machine=vuuno4kse --with-dtsdownmix --with-dts --with-pcm --with-eac3 --with-amr --with-wmv --with-vb6 --with-vb8 --with-vb9 --with-spark --with-h265
+          # HiSilicon (sf8008 and others)
+          - name: hisilicon
+            config: --with-machine=sf8008 --with-dts --with-pcm --with-eac3 --with-amr --with-wmv --with-vb6 --with-vb8 --with-vb9 --with-spark --with-h265 --with-wma --with-lpcm
+          # Broadcom with the 2012 byte DTS frame limit
+          - name: hd51
+            config: --with-machine=hd51 --with-dts --with-dtsdownmix --with-pcm --with-eac3 --with-amr --with-wmv --with-vb8 --with-vb9 --with-spark --with-h265
+          # Dreambox (Broadcom)
+          - name: dreambox
+            config: --with-machine=dm900 --with-pcm --with-wma --with-wmv --with-dtsdownmix --with-eac3 --with-amr --with-h265 --with-vb8 --with-vb9
+          # DreamNextGen (dreamone / dreamtwo, Amlogic decoder interface)
+          - name: dreamnextgen
+            config: --with-machine=dreamone --with-pcm --with-wma --with-wmv --with-eac3 --with-amr --with-h265 --with-vb8 --with-vb9 --with-dts
+          # GTMedia Combo (DreamNextGen interface plus AC-4)
+          - name: gtxcombo
+            config: --with-machine=gtxcombo --with-pcm --with-eac3 --with-h265 --with-vb9 --with-dts
+          # everything optional on, the H.264 level limit forced on
+          - name: all-options
+            config: --with-machine=generic --with-dts --with-dtsdownmix --with-truehd --with-lpcm --with-wma --with-amr --with-pcm --with-multichannel-pcm --with-eac3 --with-aac-loas --with-wmv --with-vb6 --with-vb8 --with-vb9 --with-spark --with-h265 --with-h264-level41=yes
+          # the defaults of configure only, audio sink only
+          - name: minimal
+            config: --with-machine=generic --with-videosink=no
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # the plugin version takes the revision of the checkout
+          fetch-depth: 1
+
+      - name: Install packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential autoconf automake libtool pkg-config \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools \
+            libdca-dev linux-libc-dev ${{ matrix.name == 'all-options' && 'libavcodec-dev' || '' }}
+          gst-inspect-1.0 --version
+
+      - name: Build, load, unit tests
+        run: bash .github/ci/build.sh "${{ matrix.name }}" ${{ matrix.config }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: logs-${{ matrix.name }}-${{ matrix.os }}
+          path: |
+            build-${{ matrix.name }}/config.log
+            build-${{ matrix.name }}/make.log
+          if-no-files-found: ignore

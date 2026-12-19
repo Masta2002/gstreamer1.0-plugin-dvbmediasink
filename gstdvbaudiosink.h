@@ -134,14 +134,19 @@ struct _GstDVBAudioSink
 	int fixed_buffersize;
 	GstClockTime fixed_buffertimestamp;
 	GstClockTime fixed_bufferduration;
-	const gchar *audio_stream_type;
+	gchar *audio_stream_type;
 
 	GstClockTime timestamp;
 	gdouble rate;
 	gboolean playing, paused, flushing, unlocking;
 	gboolean pts_written, synchronized, pass_eos, dts_cd;
+	/* DTS: the decoder is started on the first frame, see gst_dvbaudiosink_dts_start() */
+	gboolean dts_start_pending;
 	gboolean flushed, using_dts_downmix, first_paused;
 	gint64 lastpts;
+	/* decoder time at the end of the latest written buffer with a PTS,
+	 * -1: none since start or flush */
+	gint64 written_end;
 	gint64 timestamp_offset;
 	gint8 ok_to_write;
 
